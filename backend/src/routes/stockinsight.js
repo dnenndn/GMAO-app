@@ -105,7 +105,7 @@ router.get('/comparaison', async (req, res) => {
              isnull(rc.qt, 0) as recu, isnull(bl.qt, 0) as achete, isnull(so.qt, 0) as sorti, isnull(rt.qt, 0) as retourne
       from article a
       left join (select ra.id_article, sum(ra.qt_bon_etat) as qt from reception_article ra inner join reception r on ra.id_reception = r.id
-                 where r.date_reception between @from and @to group by ra.id_article) rc on rc.id_article = a.id
+                 where isnull(r.date_reel, r.date_reception) between @from and @to group by ra.id_article) rc on rc.id_article = a.id
       left join (select la.id_article, sum(la.qt) as qt from livraison_article la inner join bon_livraison b on la.id_livraison = b.id
                  where b.date_reel between @from and @to group by la.id_article) bl on bl.id_article = a.id
       left join (select ba.id_article, sum(ba.quantite) as qt from bsm_article ba inner join bsm b on ba.id_bsm = b.id
