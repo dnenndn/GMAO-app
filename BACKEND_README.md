@@ -162,6 +162,10 @@ Three screens that follow the desktop's rules; nothing is added to `GMAO_NGES`.
 - **Équipe prévue** (in an OT sheet, right `ot.assign`: managers and maintenance roles): add or remove intervenants on the OT's planned lines (`ot_ressources_fonction` / `ot_ordo_intervenant`). Rules of `ot_ordonnancement_employe.cs`: same function and cost type, not deleted, line not full; stricter than the desktop on overlaps (any real overlap with another slot of the person is refused, an adjacent slot is fine). Refused on a closed or cancelled OT. Needs the network. The hourly cost stored is the intervenant's `taux_horaire`.
 Run `sql/13_maint_log.sql` once to keep the log of who did what (`app_maint_log`).
 
+## Comparison page for the PC
+
+`http://<backend>:4000/comparaison` (or `https://gmao.ibb.sarl/comparaison`) opens, in the PC browser, the magasin comparison between what came in (receptions, delivery notes), what was issued (BSM) and returned (BRM), with the "Achetés non utilisés" view, sortable columns, search, **CSV export for Excel** and printing. It is the plain file `backend/public/comparaison.html`, served by the backend, with the same login and rights as the phone (`stock.insight`). In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon. Nothing to install.
+
 ## Offline use on the phone
 
 **Reading.** Every screen already opened keeps its last answer on the phone (IndexedDB, up to ~300 screens, wiped at logout)

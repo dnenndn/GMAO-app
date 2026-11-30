@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Magasin · Entrées / sorties</title>
+<style>
+  :root { --bg:#f5f6f8; --panel:#fff; --ink:#1d2430; --mute:#667085; --line:#e3e6eb; --accent:#1f6feb; --bad:#b3261e; --good:#1a7f37; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171c; --panel:#1d2128; --ink:#e8eaee; --mute:#98a1b0; --line:#2c323b; --accent:#5b9dff; --bad:#ff7b72; --good:#56d364; } }
+  * { box-sizing:border-box } body { margin:0; font:14px/1.4 system-ui,Segoe UI,Arial,sans-serif; background:var(--bg); color:var(--ink) }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line) }
+  header h1 { font-size:17px; margin:0; flex:1 } main { padding:16px; max-width:1300px; margin:0 auto }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:end; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:12px }
+  label { display:flex; flex-direction:column; font-size:12px; color:var(--mute); gap:3px }
+  input,select,button { font:inherit; padding:6px 9px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink) }
+  button { cursor:pointer } button.primary { background:var(--accent); border-color:var(--accent); color:#fff }
+  .seg button { border-radius:0; margin-left:-1px } .seg button:first-child { border-radius:6px 0 0 6px; margin:0 } .seg button:last-child { border-radius:0 6px 6px 0 }
+  .seg button.on { background:var(--accent); color:#fff; border-color:var(--accent) }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden }
+  th,td { padding:7px 10px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap } th:nth-child(-n+2),td:nth-child(-n+2) { text-align:left }
+  th { position:sticky; top:0; background:var(--panel); cursor:pointer; user-select:none; font-size:12px; color:var(--mute) } th.on { color:var(--ink) }
+  td:nth-child(2) { white-space:normal; min-width:240px } tr.tot td { font-weight:600; background:var(--bg) }
+  .neg { color:var(--bad); font-weight:600 } .pos { color:var(--good) } .note,.msg { color:var(--mute); font-size:12px; margin:8px 2px } .err { color:var(--bad); margin:8px 2px }
+  #login { max-width:340px; margin:60px auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; display:flex; flex-direction:column; gap:10px }
+  [hidden] { display:none !important } .spacer { flex:1 }
+  @media print { header button, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
+</style></head><body>
+<header><h1>Magasin · Entrées / sorties</h1><span id="who" class="msg"></span><button id="logout" hidden>Déconnexion</button></header>
+<form id="login" hidden>
+  <strong>Connexion</strong>
+  <label>Identifiant<input id="lg" autocomplete="username" required></label>
+  <label>Mot de passe<input id="pw" type="password" autocomplete="current-password"></label>
+  <div id="lerr" class="err"></div><button class="primary">Se connecter</button>
+</form>
+<main id="app" hidden>
+  <div class="bar">
+    <label>Du<input type="date" id="from"></label><label>Au<input type="date" id="to"></label>
+    <div class="seg"><button type="button" data-mode="tous" class="on">Tous les mouvements</button><button type="button" data-mode="non_utilises">Achetés non utilisés</button></div>
+    <label>Recherche<input id="q" placeholder="Code ou désignation…" size="26"></label>
+    <span class="spacer"></span>
+    <button type="button" id="csv">Exporter (Excel/CSV)</button><button type="button" id="print">Imprimer</button>
+  </div>
+  <div id="err" class="err"></div><div id="msg" class="msg"></div>
+  <table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
+  <div id="note" class="note"></div>
+</main>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const COLS = [['code', 'Code'], ['designation', 'Désignation'], ['stock', 'Stock'], ['recu', 'Reçu'], ['achete', 'Acheté (BL)'], ['sorti', 'Sorti'], ['retourne', 'Retours'], ['solde', 'Solde']];
+  const st = { rows: [], totaux: null, sort: 'solde', dir: 1, mode: 'tous' };
+  const tok = () => { try { return sessionStorage.getItem('gmao_pc_token') || ''; } catch (e) { return ''; } };
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const num = (v) => Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 });
+  const sg = (v) => (v > 0 ? '+' : '') + num(v);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const today = new Date(); const start = new Date(today.getTime() - 30 * 864e5);
+  $('from').value = iso(start); $('to').value = iso(today);
+
+  function showLogin(msg) { $('login').hidden = false; $('app').hidden = true; $('logout').hidden = true; $('who').textContent = ''; $('lerr').textContent = msg || ''; }
+  function showApp() { $('login').hidden = true; $('app').hidden = false; $('logout').hidden = false; load(); }
+  $('login').onsubmit = async (e) => {
+    e.preventDefault(); $('lerr').textContent = '';
+    try {
+      const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: $('lg').value.trim(), password: $('pw').value }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Connexion impossible.');
+      if (d.first_login || !d.token) throw new Error("Ce compte n'a pas encore de mot de passe : choisissez-le d'abord sur le téléphone.");
+      try { sessionStorage.setItem('gmao_pc_token', d.token); sessionStorage.setItem('gmao_pc_user', d.user.login); } catch (x) { /* ignore */ }
+      $('who').textContent = d.user.login; showApp();
+    } catch (x) { $('lerr').textContent = x.message; }
+  };
+  $('logout').onclick = () => { try { sessionStorage.clear(); } catch (e) { /* ignore */ } showLogin(); };
+
+  let timer = null;
+  async function load() {
+    $('err').textContent = ''; $('msg').textContent = 'Chargement…';
+    const q = new URLSearchParams({ from: $('from').value, to: $('to').value, mode: st.mode, search: $('q').value.trim() });
+    try {
+      const r = await fetch('/api/stock-insight/comparaison?' + q, { headers: { Authorization: 'Bearer ' + tok() } });
+      if (r.status === 401) { showLogin('Session expirée : reconnectez-vous.'); return; }
+      const d = await r.json();
+      if (r.status === 403) throw new Error("Vous n'avez pas le droit « Analyse stock ».");
+      if (!r.ok) throw new Error(d.error || 'Erreur.');
+      st.rows = d.rows; st.totaux = d.totaux; st.tronque = d.tronque; draw();
+      $('msg').textContent = `${d.rows.length} article(s) · du ${d.from} au ${d.to}` + (d.tronque ? ' · liste limitée aux 500 premiers : réduisez la période ou cherchez un article.' : '');
+    } catch (x) { $('err').textContent = x.message; $('msg').textContent = ''; }
+  }
+  function draw() {
+    $('head').innerHTML = COLS.map(([k, l]) => `<th data-k="${k}" class="${st.sort === k ? 'on' : ''}">${l}${st.sort === k ? (st.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('');
+    $('head').querySelectorAll('th').forEach((th) => { th.onclick = () => { const k = th.dataset.k; if (st.sort === k) st.dir = -st.dir; else { st.sort = k; st.dir = (k === 'code' || k === 'designation') ? 1 : (k === 'solde' ? 1 : -1); } draw(); }; });
+    const k = st.sort, d = st.dir;
+    const rows = st.rows.slice().sort((a, b) => (typeof a[k] === 'string' ? a[k].localeCompare(b[k], 'fr') : a[k] - b[k]) * d);
+    const T = st.totaux;
+    $('body').innerHTML = (T ? `<tr class="tot"><td></td><td>Total</td><td></td><td>${num(T.recu)}</td><td>${num(T.achete)}</td><td>${num(T.sorti)}</td><td>${num(T.retourne)}</td><td class="${T.solde < 0 ? 'neg' : 'pos'}">${sg(T.solde)}</td></tr>` : '')
+      + rows.map((r) => `<tr><td>${esc(r.code)}</td><td>${esc(r.designation)}</td><td>${num(r.stock)}</td><td>${num(r.recu)}</td><td>${num(r.achete)}</td><td>${num(r.sorti)}</td><td>${num(r.retourne)}</td><td class="${r.solde < 0 ? 'neg' : 'pos'}">${sg(r.solde)}</td></tr>`).join('')
+      || '<tr><td colspan="8" style="text-align:center;color:var(--mute)">Aucun mouvement sur la période.</td></tr>';
+    $('note').textContent = st.mode === 'non_utilises'
+      ? "Articles reçus ou achetés sur la période et sans aucune sortie (BSM) depuis le début de la période jusqu'à aujourd'hui."
+      : "Reçu = quantité en bon état reçue au magasin (réceptions). Acheté (BL) = bons de livraison fournisseur, donné à titre de comparaison. Sorti = BSM. Retours = BRM. Solde = Reçu + Retours − Sorti. Les entrées manuelles de stock ne sont pas comptées.";
+  }
+  const again = () => { clearTimeout(timer); timer = setTimeout(load, 350); };
+  $('from').onchange = $('to').onchange = load; $('q').oninput = again;
+  document.querySelectorAll('[data-mode]').forEach((b) => { b.onclick = () => { st.mode = b.dataset.mode; document.querySelectorAll('[data-mode]').forEach((x) => x.classList.toggle('on', x === b)); load(); }; });
+  $('print').onclick = () => window.print();
+  $('csv').onclick = () => {
+    const cell = (v) => { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const rows = [COLS.map((c) => c[1])].concat(st.rows.map((r) => COLS.map(([k]) => (typeof r[k] === 'number' ? String(r[k]).replace('.', ',') : r[k]))));
+    const blob = new Blob(['﻿' + rows.map((r) => r.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `entrees-sorties_${$('from').value}_${$('to').value}${st.mode === 'non_utilises' ? '_non-utilises' : ''}.csv`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  if (tok()) { try { $('who').textContent = sessionStorage.getItem('gmao_pc_user') || ''; } catch (e) { /* ignore */ } showApp(); } else showLogin();
+})();
+</script></body></html>

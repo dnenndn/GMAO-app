@@ -77,6 +77,7 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+app.use('/', require('./routes/pcPages'));
 app.use('/api/auth', authRoutes);
 app.use('/api/articles', requireAuth, requireAny(['stock.view', 'bsm.create', 'brm.create', 'da.create']), articlesRoutes);
 app.use('/api/reference-data', referenceDataRoutes);
