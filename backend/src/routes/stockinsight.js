@@ -113,7 +113,7 @@ router.get('/comparaison', async (req, res) => {
       left join (select ba.id_article, sum(ba.quantite) as qt from brm_article ba inner join brm b on ba.id_brm = b.id
                  where b.date_retour between @from and @to group by ba.id_article) rt on rt.id_article = a.id
       where a.deleted = @d and ${unused ? '(rc.qt > 0 or bl.qt > 0) and isnull(so.qt, 0) = 0' : '(rc.qt is not null or bl.qt is not null or so.qt is not null or rt.qt is not null)'}
-        and (@s is null or a.code_article like @s escape '\' or a.designation like @s escape '\')
+        and (@s is null or a.code_article like @s escape '\\' or a.designation like @s escape '\\')
       order by ${unused ? 'isnull(rc.qt, 0) + isnull(bl.qt, 0) desc' : '(isnull(rc.qt, 0) + isnull(rt.qt, 0) - isnull(so.qt, 0))'}, a.designation`);
     const n = (v) => Math.round(Number(v || 0) * 100) / 100;
     const tronque = r.recordset.length > LIMIT;
