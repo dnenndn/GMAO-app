@@ -80,7 +80,10 @@ app.get('/api/health', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/articles', requireAuth, requireAny(['stock.view', 'bsm.create', 'brm.create', 'da.create']), articlesRoutes);
 app.use('/api/reference-data', referenceDataRoutes);
-app.post(['/api/bsm', '/api/maintenance/di'], requireAuth, idempotent);
+// Everything the phone may queue while offline is protected against being applied twice (body.client_ref).
+app.post(['/api/bsm', '/api/maintenance/di', '/api/brm', '/api/da', '/api/reception', '/api/carburant/cuve', /^\/api\/maintenance\/ot\/\d+\/note$/, /^\/api\/atelier\/of\/\d+\/receptions$/, /^\/api\/outillage\/(sortie|\d+\/retour)$/], requireAuth, idempotent);
+app.use('/api/offline', require('./routes/offline'));
+app.use('/api/outillage', require('./routes/outillage'));
 app.use('/api/bsm', bsmRoutes);
 app.use('/api/reception', receptionRoutes);
 app.use('/api/brm', brmRoutes);

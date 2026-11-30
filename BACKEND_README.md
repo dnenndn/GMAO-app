@@ -122,7 +122,8 @@ Logs: `backend\logs\backend.log`. Remove it with `uninstall-autostart.bat`. Clos
 `sql/05_di_photos.sql` (DI photos), `sql/06_engin_seuil.sql` (per-engine fuel alert threshold),
 `sql/07_user_permissions.sql` (per-user feature permissions), `sql/08_ot_notes.sql` (OT notes and closing requests),
 `sql/09_client_ref.sql` (protects against a BSM / DI sent twice by the offline queue),
-`sql/10_cuve_controle.sql` (tank checks), `sql/11_app_users.sql` (the app's own users).
+`sql/10_cuve_controle.sql` (tank checks), `sql/11_app_users.sql` (the app's own users),
+`sql/13_maint_log.sql` (who did what for tool check-outs and crew assignment; the app works without it but nothing is logged).
 
 ## The app's own users
 
@@ -153,12 +154,30 @@ Step 4 (quality of incoming coils): *Qualité* screen, right `feuillard.qualite`
 
 Only the owner (`OWNER_LOGINS` in `.env`, default `marwen`) has every right and manages users and rights: he opens *Utilisateurs* > 🔐 next to a user and ticks / unticks every feature. Everybody else, even with the role Administrateur, gets his role's rights plus the exceptions the owner set, and never the user management. Only the exceptions to the role's defaults are stored.
 
+## Maintenance indicators, tools, crew assignment
+
+Three screens that follow the desktop's rules; nothing is added to `GMAO_NGES`.
+- **Indicateurs** (Maintenance, right `maintenance.kpi`): MTBF, MTTR, availability, TTR, TBF, λ, µ per equipment / sub-equipment / organe over a period, worst MTBF first. Same formulas as the desktop (`ot_kpi_tous.cs`): closed OT that are not preventive; TBF, MTBF, availability and λ are shown as "-" when the group has a single OT.
+- **Outillage** (tab, right `outillage.use`: Administrateur, Responsable Méthode, Responsable Magasin, Magasinier, Technicien): check a tool out to an intervenant and return it, as `Outillage_utilisation_lancement.cs` does (`tab_lancement_affectation` + `outils.statut`). Both statements are one transaction and the tool is taken with a conditional update, so two people cannot take the same tool. Works offline (queued, then refused with the reason if someone else took the tool meanwhile). Dates: today or the last 7 days.
+- **Équipe prévue** (in an OT sheet, right `ot.assign`: managers and maintenance roles): add or remove intervenants on the OT's planned lines (`ot_ressources_fonction` / `ot_ordo_intervenant`). Rules of `ot_ordonnancement_employe.cs`: same function and cost type, not deleted, line not full; stricter than the desktop on overlaps (any real overlap with another slot of the person is refused, an adjacent slot is fine). Refused on a closed or cancelled OT. Needs the network. The hourly cost stored is the intervenant's `taux_horaire`.
+Run `sql/13_maint_log.sql` once to keep the log of who did what (`app_maint_log`).
+
 ## Offline use on the phone
 
-Recent lists (DI, OT, agenda, DA, reference data, stock alerts, fuel) stay readable without network, with a bar saying
-so. A new BSM or DI created without network is kept on the phone and sent automatically when the server answers again
-(tap the bar to see / cancel the queue). If the request is refused at that time (for example not enough stock any
-more) it stays in the queue with the reason.
+**Reading.** Every screen already opened keeps its last answer on the phone (IndexedDB, up to ~300 screens, wiped at logout)
+and is shown again without network, with a bar giving the date of the data. The app also downloads, at login and then at
+most every 12 hours (never on mobile data while the data saver is on), a compact **article catalogue**
+(`GET /api/offline/catalog`, same rights as the article search) and the lists needed to fill the forms, so the storekeeper
+can search articles and prepare documents with no network. The stock shown is the one of the last update.
+
+**Writing.** These actions are kept on the phone when the server cannot be reached and sent automatically, in order, when
+it answers again (every request carries a `client_ref`, so a document is never created twice - `sql/09_client_ref.sql`):
+BSM, BRM, DA, DI (with photos), note or closing request on an OT, goods receipt, workshop (OF) receipt, tank check,
+and the Feuillard entries / issues / returns / supplier returns / production / coil measurements, and tool check-out / return (Outillage). If the server refuses the request
+when it is finally sent (for example not enough stock any more) it stays in the queue with the reason (tap the bar).
+
+**Needs the network:** assigning people to an OT's slots (it checks the other OTs), approvals (BSM, BRM, DA), users and rights, editing or deleting something already saved, the daily
+production report, PDF reports, server photos, live stock. Home > "Mode hors ligne" lists this and updates the data on demand.
 
 ## Know when the backend is down (external monitor)
 

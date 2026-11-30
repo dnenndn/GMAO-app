@@ -7,6 +7,9 @@ const { loadCompteurs } = require('../preventifCompteur');
 const { loginsByIds } = require('../userLookup');
 const { can, requireFeature } = require('../features');
 const { notifyRoles } = require('../push');
+const { indicators, toDate } = require('../maintKpi');
+const { checkAssignment } = require('../maintAssign');
+const { log: maintLog } = require('../maintLog');
 const { parseDate, iso, period, likeEscape, intParam, todayUtc } = require('../lib');
 
 // Maintenance: breakdown requests (DI), work orders (OT), agenda.
@@ -367,6 +370,100 @@ router.get('/ot', async (req, res) => {
   }
 });
 
+// ---- Planned crew of an OT: lines (ot_ressources_fonction) and the people on them (ot_ordo_intervenant) -----------------
+const OT_LOCKED = ['Clôturé', 'Annulé', 'Annulée'];
+class AssignRefused extends Error { constructor(msg, status = 409) { super(msg); this.status = status; } }
+const lineSlot = (l) => { const debut = toDate(l.date_debut, l.heure_debut); return debut ? { debut, fin: new Date(debut.getTime() + (Number(l.min_planif) || 0) * 60000) } : null; };
+async function loadRessources(pool, otId) {
+  const lines = await pool.request().input('id', sql.Int, otId).query(`
+    select rf.id, rf.id_fonction, f.designation as fonction, rf.type_cout, rf.nbre_requis, rf.min_planif, rf.date_debut, rf.heure_debut
+    from ot_ressources_fonction rf inner join fonction_intervenant f on rf.id_fonction = f.id where rf.id_ot = @id order by rf.date_debut, rf.heure_debut`);
+  const who = await pool.request().input('id', sql.Int, otId).query(`
+    select oi.id, oi.id_ressource_fonction as rid, oi.id_intervenant, i.nom from ot_ordo_intervenant oi
+    inner join ot_ressources_fonction rf on oi.id_ressource_fonction = rf.id left join intervenant i on oi.id_intervenant = i.id where rf.id_ot = @id order by oi.id`);
+  return lines.recordset.map((l) => {
+    const slot = lineSlot(l);
+    return { id: l.id, fonction: (l.fonction || '').trim(), type_cout: (l.type_cout || '').trim(), requis: Number(l.nbre_requis) || 0,
+      debut: slot ? slot.debut.toISOString() : null, fin: slot ? slot.fin.toISOString() : null,
+      affectes: who.recordset.filter((w) => w.rid === l.id).map((w) => ({ id: w.id, id_intervenant: w.id_intervenant, nom: (w.nom || '').trim() })) };
+  });
+}
+async function loadLine(rq, rid) {
+  const r = await rq().input('r', sql.Int, rid).input('del', sql.Int, 0).query(`
+    select rf.id, rf.id_ot, rf.id_fonction, rf.type_cout, rf.nbre_requis, rf.min_planif, rf.date_debut, rf.heure_debut, o.statut
+    from ot_ressources_fonction rf inner join ordre_travail o on rf.id_ot = o.id where rf.id = @r and o.deleted = @del`);
+  return r.recordset[0] || null;
+}
+const assignFail = (res, err, what) => {
+  if (err && err.status) return res.status(err.status).json({ error: err.message });
+  console.error(`maintenance ${what} error:`, err);
+  res.status(500).json({ error: 'Erreur serveur.' });
+};
+
+// Candidates for a line: the desktop's list (same function, same cost type, not deleted) minus people already on the
+// line and people busy on the slot.
+router.get('/ot/ressources/:rid/candidats', requireFeature('ot.assign'), async (req, res) => {
+  const rid = intParam(req.params.rid);
+  if (rid == null) return res.status(400).json({ error: 'Ligne invalide.' });
+  try {
+    const pool = await getPool(); const rq = () => pool.request();
+    const line = await loadLine(rq, rid);
+    if (!line) return res.status(404).json({ error: 'Ligne introuvable.' });
+    const slot = lineSlot(line);
+    const [all, assigned] = await Promise.all([
+      rq().input('f', sql.Int, line.id_fonction).input('t', sql.VarChar, (line.type_cout || '').trim()).query('select i.id, i.nom from intervenant i where i.id_fonction = @f and i.deleted = 0 and i.type_cout = @t order by i.nom'),
+      rq().input('r', sql.Int, rid).query('select id_intervenant from ot_ordo_intervenant where id_ressource_fonction = @r')]);
+    let busy = [];
+    if (slot) busy = (await rq().input('debut', sql.DateTime, slot.debut).input('fin', sql.DateTime, slot.fin).query('select distinct id_intervenant from ot_ordo_intervenant where debut < @fin and fin > @debut')).recordset.map((x) => x.id_intervenant);
+    const out = all.recordset.filter((p) => !busy.includes(p.id) && !assigned.recordset.some((a) => a.id_intervenant === p.id));
+    res.json({ candidats: out.map((p) => ({ id: p.id, nom: (p.nom || '').trim() })) });
+  } catch (err) { assignFail(res, err, 'candidats'); }
+});
+
+router.post('/ot/:id/affectations', requireFeature('ot.assign'), async (req, res) => {
+  const id = intParam(req.params.id), rid = intParam((req.body || {}).id_ressource_fonction), pid = intParam((req.body || {}).id_intervenant);
+  if (id == null || rid == null || pid == null) return res.status(400).json({ error: 'Ligne ou intervenant invalide.' });
+  try {
+    const pool = await getPool(); const tx = new sql.Transaction(pool); await tx.begin();
+    try {
+      const rq = () => tx.request();
+      const line = await loadLine(rq, rid);
+      if (!line || line.id_ot !== id) throw new AssignRefused('Ligne introuvable pour cet OT.', 404);
+      if (OT_LOCKED.includes((line.statut || '').trim())) throw new AssignRefused(`Cet OT est ${(line.statut || '').trim().toLowerCase()} : l'équipe ne peut plus être modifiée.`, 409);
+      const slot = lineSlot(line);
+      if (!slot) throw new AssignRefused('Le créneau de cette ligne est incomplet (modifiez-le au bureau).', 409);
+      const p = (await rq().input('p', sql.Int, pid).query('select id, nom, id_fonction, type_cout, deleted, taux_horaire from intervenant where id = @p')).recordset[0];
+      if (!p) throw new AssignRefused('Intervenant introuvable.', 400);
+      const existing = (await rq().input('r', sql.Int, rid).query('select id_intervenant from ot_ordo_intervenant with (updlock, holdlock) where id_ressource_fonction = @r')).recordset;
+      const open = (await rq().input('p', sql.Int, pid).query('select debut, fin from ot_ordo_intervenant where id_intervenant = @p')).recordset.map((x) => ({ debut: new Date(x.debut), fin: new Date(x.fin) }));
+      const why = checkAssignment({ ...line, ...slot }, { ...p, deleted: p.deleted ? 1 : 0 }, existing, open);
+      if (why) throw new AssignRefused(why, 409);
+      const r = await rq().input('r', sql.Int, rid).input('p', sql.Int, pid).input('d', sql.DateTime, slot.debut).input('f', sql.DateTime, slot.fin).input('c', sql.Real, Number(p.taux_horaire) || 0)
+        .query('insert into ot_ordo_intervenant (id_ressource_fonction, id_intervenant, debut, fin, cout_horaire) values (@r, @p, @d, @f, @c) select cast(scope_identity() as int) as id');
+      await tx.commit();
+      await maintLog(req, 'ot_affecter', r.recordset[0].id, `OT ${id} : ${(p.nom || '').trim()} affecté`);
+      res.status(201).json({ ok: true, id: r.recordset[0].id });
+    } catch (e) { try { await tx.rollback(); } catch (e2) { /* already closed */ } throw e; }
+  } catch (err) { assignFail(res, err, 'affecter'); }
+});
+
+router.delete('/ot/affectations/:aid', requireFeature('ot.assign'), async (req, res) => {
+  const aid = intParam(req.params.aid);
+  if (aid == null) return res.status(400).json({ error: 'Affectation invalide.' });
+  try {
+    const pool = await getPool();
+    const r = (await pool.request().input('a', sql.Int, aid).input('del', sql.Int, 0).query(`
+      select oi.id, oi.id_ressource_fonction as rid, oi.id_intervenant, rf.id_ot, o.statut, i.nom
+      from ot_ordo_intervenant oi inner join ot_ressources_fonction rf on oi.id_ressource_fonction = rf.id inner join ordre_travail o on rf.id_ot = o.id
+      left join intervenant i on oi.id_intervenant = i.id where oi.id = @a and o.deleted = @del`)).recordset[0];
+    if (!r) return res.status(404).json({ error: 'Affectation introuvable.' });
+    if (OT_LOCKED.includes((r.statut || '').trim())) return res.status(409).json({ error: `Cet OT est ${(r.statut || '').trim().toLowerCase()} : l'équipe ne peut plus être modifiée.` });
+    await pool.request().input('a', sql.Int, aid).query('delete ot_ordo_intervenant where id = @a');
+    await maintLog(req, 'ot_desaffecter', aid, `OT ${r.id_ot} : ${(r.nom || '').trim()} retiré`);
+    res.json({ ok: true });
+  } catch (err) { assignFail(res, err, 'desaffecter'); }
+});
+
 router.get('/ot/:id', async (req, res) => {
   const id = intParam(req.params.id);
   if (id == null) return res.status(400).json({ error: 'OT invalide.' });
@@ -394,6 +491,7 @@ router.get('/ot/:id', async (req, res) => {
         from bsm b inner join bsm_article ba on ba.id_bsm = b.id inner join article a on ba.id_article = a.id
         where b.li_ot = @id order by b.date_bsm, a.designation`)
     ]);
+    const ressources = await loadRessources(pool, id);
     let notes = [];
     try {
       const app = await getAppPool();
@@ -413,7 +511,8 @@ router.get('/ot/:id', async (req, res) => {
       ...(showMoney ? { cout: Math.round(Number(x.quantite) * Number(x.prix_ht || 0) * 1000) / 1000 } : {})
     }));
     res.json({
-      ...otRow(o, path), n_di: (o.n_di || '').trim(), intervenants, pieces, notes, can_update: can(req, 'ot.update') && (o.statut || '').trim() !== 'Clôturé',
+      ...otRow(o, path), n_di: (o.n_di || '').trim(), intervenants, pieces, notes, ressources, can_update: can(req, 'ot.update') && (o.statut || '').trim() !== 'Clôturé',
+      can_assign: can(req, 'ot.assign') && !OT_LOCKED.includes((o.statut || '').trim()),
       ...(showMoney ? {
         cout_main_oeuvre: Math.round(intervenants.reduce((s, x) => s + x.cout, 0) * 1000) / 1000,
         cout_pieces: Math.round(pieces.reduce((s, x) => s + x.cout, 0) * 1000) / 1000
@@ -452,6 +551,32 @@ router.post('/ot/:id/note', requireFeature('ot.update'), async (req, res) => {
   } catch (err) {
     console.error('maintenance ot note error:', err);
     res.status(500).json({ error: 'Erreur serveur (la table des notes est-elle créée ? voir sql/08_ot_notes.sql).' });
+  }
+});
+
+// Reliability indicators per equipment / sub-equipment / organe (same rule as the desktop: closed OT that are not
+// preventive, MTBF / MTTR / availability). Worst (lowest MTBF) first; groups without MTBF last.
+const KPI_LEVEL = { equipement: 'equipement', sous: 'sous_equipement', organe: 'organe' };
+router.get('/indicateurs', requireFeature('maintenance.kpi'), async (req, res) => {
+  const col = KPI_LEVEL[req.query.niveau || 'equipement'];
+  if (!col) return res.status(400).json({ error: 'Niveau invalide.' });
+  const p = period(req, 365);
+  if (p.error) return res.status(400).json({ error: p.error });
+  try {
+    const pool = await getPool();
+    const rq = deletedInt(pool.request()).input('d1', sql.Date, p.from).input('d2', sql.Date, p.to);
+    let where = "where o.deleted = @del and o.statut = N'Clôturé' and o.type not like N'%Préventive%' and o.date_debut between @d1 and @d2";
+    const q = String(req.query.search || '').trim().slice(0, 60);
+    if (q) { rq.input('q', sql.NVarChar, `%${likeEscape(q)}%`); where += " and (eq.code like @q escape '\\' or eq.designation like @q escape '\\')"; }
+    const r = await rq.query(`
+      select o.${col} as k, eq.code, eq.designation, o.date_debut, o.heure_debut, o.date_fin, o.heure_fin
+      from ordre_travail o inner join equipement eq on o.${col} = eq.id ${where}`);
+    const rows = indicators(r.recordset.map((x) => ({ key: x.k, code: (x.code || '').trim(), designation: (x.designation || '').trim(), debut: toDate(x.date_debut, x.heure_debut), fin: toDate(x.date_fin, x.heure_fin) })))
+      .sort((a, b) => (a.mtbf == null) - (b.mtbf == null) || (a.mtbf ?? 0) - (b.mtbf ?? 0) || b.ttr - a.ttr);
+    res.json({ from: iso(p.from), to: iso(p.to), niveau: req.query.niveau || 'equipement', rows: rows.slice(0, 300) });
+  } catch (err) {
+    console.error('maintenance indicateurs error:', err);
+    res.status(500).json({ error: 'Erreur serveur.' });
   }
 });
 

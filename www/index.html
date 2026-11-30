@@ -587,7 +587,8 @@
   }
   function clearSession() {
     clearApiCache();
-    localStorage.removeItem('gmao_session');
+    localStorage.removeItem('gmao_session'); localStorage.removeItem('gmao_warm_at');
+    try { idb.clear('reads').catch(() => {}); idb.clear('kv').catch(() => {}); } catch (e) { /* no IndexedDB */ }
     state.token = null;
     state.user = null;
     state.perms = null;
@@ -740,7 +741,7 @@
       let data;
       try { data = await networkFetch(path, options); }
       catch (e) {
-        const old = e.network && offlineRead(key, path);
+        const old = e.network && await offlineRead(key, path);
         if (!old) throw e;
         return old;                      // offline: show what the phone last saw (banner says so)
       }
@@ -762,24 +763,86 @@
   //    sent automatically when the server answers again. Every queued request carries a
   //    unique client_ref so the server never creates the same document twice.
   //    Business refusals (e.g. not enough stock by then) are shown in the queue, not retried.
-  const OFFLINE_READ = [/^\/maintenance\/(di|ot|agenda|options|equipements)/, /^\/da\/options/, /^\/reference-data\//, /^\/bsm\/pending/,
-    /^\/brm\/pending/, /^\/movements\/mine/, /^\/stock-insight\//, /^\/da-review/, /^\/carburant\/(engins|alertes)/, /^\/da\/mine/];
+  // Every GET answer is kept (except the ones listed here) so any screen already opened can be
+  // shown again with no network. Stored in IndexedDB: large enough for the whole phone workload.
+  const OFFLINE_SKIP = [/^\/auth\//, /^\/admin\//, /^\/permissions\//, /^\/notifications\/unread-count/, /^\/nfc\//, /^\/health/, /^\/offline\//, /^\/articles\?/];
   const OFF_KEY = 'gmao_off_v1', Q_KEY = 'gmao_queue_v1';
   const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
-  function offlineSave(key, path, data) {
-    if (!OFFLINE_READ.some((r) => r.test(path))) return;
-    const txt = JSON.stringify(data); if (txt.length > 150000) return;
-    const all = lsGet(OFF_KEY, {}); all[key] = { at: Date.now(), data };
-    const keys = Object.keys(all).sort((a, b) => all[b].at - all[a].at);
-    keys.slice(40).forEach((k) => delete all[k]);
-    if (!lsSet(OFF_KEY, all)) { keys.slice(10).forEach((k) => delete all[k]); lsSet(OFF_KEY, all); }
+  try { localStorage.removeItem(OFF_KEY); } catch (e) { /* old cache format */ }
+  const idb = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((ok, ko) => {
+      try {
+        const r = indexedDB.open('gmao_offline', 1);
+        r.onupgradeneeded = () => { r.result.createObjectStore('reads'); r.result.createObjectStore('kv'); };
+        r.onsuccess = () => ok(r.result); r.onerror = () => { dbp = null; ko(r.error); };
+      } catch (e) { dbp = null; ko(e); }
+    }));
+    const run = async (store, mode, fn) => { const db = await open(); return new Promise((ok, ko) => { const t = db.transaction(store, mode); let out; try { out = fn(t.objectStore(store)); } catch (e) { ko(e); return; } t.oncomplete = () => ok(out && 'result' in out ? out.result : out); t.onerror = t.onabort = () => ko(t.error); }); };
+    return {
+      get: (st, k) => run(st, 'readonly', (o) => o.get(k)),
+      put: (st, k, v) => run(st, 'readwrite', (o) => o.put(v, k)),
+      del: (st, k) => run(st, 'readwrite', (o) => o.delete(k)),
+      clear: (st) => run(st, 'readwrite', (o) => o.clear()),
+      count: (st) => run(st, 'readonly', (o) => o.count()),
+      // oldest entries first, values not loaded into memory twice
+      stamps: (st) => new Promise(async (ok, ko) => { try { const db = await open(); const out = []; const c = db.transaction(st, 'readonly').objectStore(st).openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { out.push([cur.key, cur.value && cur.value.at || 0]); cur.continue(); } else ok(out); }; c.onerror = () => ko(c.error); } catch (e) { ko(e); } })
+    };
+  })();
+  let offSaves = 0;
+  async function offlineSave(key, path, data) {
+    if (OFFLINE_SKIP.some((r) => r.test(path))) return;
+    try {
+      if (JSON.stringify(data).length > 2500000) return;
+      await idb.put('reads', key, { at: Date.now(), data });
+      if (++offSaves % 25 === 0 && (await idb.count('reads')) > 400) {
+        const st = (await idb.stamps('reads')).sort((a, b) => a[1] - b[1]);
+        for (const [k] of st.slice(0, st.length - 300)) await idb.del('reads', k);
+      }
+    } catch (e) { /* storage full or unavailable: the app still works online */ }
   }
-  function offlineRead(key, path) {
-    if (!OFFLINE_READ.some((r) => r.test(path))) return null;
-    const hit = lsGet(OFF_KEY, {})[key]; if (!hit) return null;
-    state.staleAt = hit.at; updateNetBar();
-    return hit.data;
+  async function offlineRead(key, path) {
+    try {
+      if (/^\/articles\?/.test(path)) { const r = await catalogSearch(path); if (r) return r; return null; }
+      if (OFFLINE_SKIP.some((r) => r.test(path))) return null;
+      const hit = await idb.get('reads', key); if (!hit) return null;
+      state.staleAt = hit.at; updateNetBar();
+      return hit.data;
+    } catch (e) { return null; }
+  }
+  // ---- Article catalogue: lets the storekeeper search articles and prepare BSM / BRM / DA offline ----
+  const CATALOG_MAX_AGE = 12 * 3600000;
+  const flat = (t) => String(t == null ? '' : t).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const catalogKey = () => 'catalog|' + (state.user ? state.user.id : '');
+  const canCatalog = () => ['stock.view', 'bsm.create', 'brm.create', 'da.create'].some(can);
+  async function catalogInfo() { try { const c = await idb.get('kv', catalogKey()); return c ? { at: c.at, n: c.rows.length } : null; } catch (e) { return null; } }
+  async function syncCatalog(force) {
+    if (!state.token || !state.user || !state.perms || !canCatalog() || state.offline) return false;
+    try {
+      const cur = await idb.get('kv', catalogKey());
+      if (!force && cur && Date.now() - cur.at < CATALOG_MAX_AGE) return false;
+      if (!force && skipBackground()) return false;
+      const d = await api('/offline/catalog', { fresh: true });
+      if (!d || !Array.isArray(d.rows)) throw new Error('Catalogue indisponible');
+      await idb.put('kv', catalogKey(), { at: Date.now(), generated_at: d.generated_at, rows: d.rows });
+      return true;
+    } catch (e) { if (force) throw e; return false; }
+  }
+  async function catalogSearch(path) {
+    const c = await idb.get('kv', catalogKey()); if (!c) return null;
+    const q = new URL('http://x' + path).searchParams;
+    const words = flat(q.get('search') || '').split(/\s+/).filter(Boolean);
+    const limit = Math.min(Math.max(parseInt(q.get('limit'), 10) || 100, 1), 100);
+    const mag = q.get('magasin_id') ? Number(q.get('magasin_id')) : null;
+    const rows = [];
+    for (const a of c.rows) {
+      if (mag != null && a.id_magasin !== mag) continue;
+      const hay = flat([a.designation, a.code_article, a.reference].join(' '));
+      if (words.every((w) => hay.includes(w))) { rows.push(a); if (rows.length >= limit) break; }
+    }
+    state.staleAt = c.at; updateNetBar();
+    return rows;
   }
   function netUp() { if (state.offline || state.staleAt) { state.offline = false; state.staleAt = null; updateNetBar(); } if (queueFor().length) syncQueue(); }
   function netDown() { if (!state.offline) { state.offline = true; updateNetBar(); } }
@@ -841,7 +904,7 @@
     if (!bar) {
       bar = document.createElement('div'); bar.id = 'net-bar';
       bar.style.cssText = 'position:fixed;left:8px;right:8px;bottom:calc(68px + var(--safe-bottom));z-index:30;background:#3b3b3b;color:#fff;border-radius:10px;padding:8px 12px;font-size:0.85rem;text-align:center;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)';
-      bar.onclick = () => { if (queueFor().length) openQueueSheet(); else checkServerNow(); };
+      bar.onclick = () => { if (queueFor().length) openQueueSheet(); else openOfflineSheet(); };
       document.body.appendChild(bar);
     }
     bar.textContent = msg.join(' · ');
@@ -859,9 +922,56 @@
     };
     draw();
   }
-  window.addEventListener('online', () => { syncQueue(); });
+  // What the phone prepares so it can be used with no network. Only screens the person has the right to use.
+  const WARM = [['da.create', '/da/options'], ['da.create', '/da/mine'], ['di.create', '/maintenance/options'], ['maintenance.view', '/maintenance/di'], ['maintenance.view', '/maintenance/ot'],
+    ['bsm.create', '/reference-data/familles'], ['bsm.create', '/reference-data/magasins'], ['bsm.create', '/reference-data/intervenants'], ['brm.create', '/reference-data/return-reasons'],
+    ['stock.view', '/movements/mine'], ['feuillard.write', '/feuillard/refs'], ['feuillard.production', '/feuillard/refs'], ['feuillard.stats', '/feuillard/stock'], ['outillage.use', '/outillage'], ['outillage.use', '/outillage/options']];
+  async function warmOffline() {
+    const seen = new Set();
+    for (const [right, path] of WARM) { if (!can(right) || seen.has(path)) continue; seen.add(path); try { await api(path, { fresh: true }); } catch (e) { if (e.network || e.auth) return false; } }
+    return true;
+  }
+  async function prepareOffline(force) {
+    if (!state.token || !state.perms || state.offline) return;
+    const last = lsGet('gmao_warm_at', 0);
+    if (!force && (Date.now() - last < CATALOG_MAX_AGE || skipBackground())) return;
+    await syncCatalog(force); await warmOffline(); lsSet('gmao_warm_at', Date.now());
+  }
+  function openOfflineSheet() {
+    const { sheet, close } = openSheet('<div></div>');
+    const draw = async () => {
+      const info = await catalogInfo(); const q = queueFor(); const pend = q.filter((x) => !x.error).length, bad = q.length - pend;
+      const when = (t) => new Date(t).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const yes = ['Créer une sortie de stock (BSM), un retour (BRM), une demande d\'achat, une demande d\'intervention avec photos', 'Ajouter une note ou une demande de clôture sur un OT', 'Enregistrer une réception de commande ou d\'OF, un contrôle de cuve',
+        'Feuillard : entrées, sorties, retours, production, mesures de bobines', 'Outillage : sortie et retour d\'un outil', 'Chercher un article et revoir les écrans déjà ouverts (dernières données connues)'];
+      const no = ['Validations (BSM, BRM, DA), gestion des utilisateurs et des droits', 'Modifier ou supprimer une saisie déjà enregistrée, rapports de production du jour', 'Rapport PDF, photos du serveur, stock en temps réel'];
+      sheet.innerHTML = `<h2 style="margin-top:0">📴 Mode hors ligne</h2>
+        <div class="muted">${state.offline ? 'Serveur injoignable en ce moment : vos saisies sont gardées sur le téléphone.' : 'Vous êtes connecté. Hors réseau, l\'application continue avec les données ci-dessous.'}</div>
+        <h3 style="margin:10px 0 4px">Possible sans réseau</h3><ul style="margin:0;padding-left:18px">${yes.map((x) => `<li>${x}</li>`).join('')}</ul>
+        <h3 style="margin:10px 0 4px">Demande le réseau</h3><ul style="margin:0;padding-left:18px">${no.map((x) => `<li>${x}</li>`).join('')}</ul>
+        <h3 style="margin:10px 0 4px">Sur ce téléphone</h3>
+        <div>Catalogue d'articles : ${info ? `<strong>${info.n} article(s)</strong>, mis à jour le ${when(info.at)}` : '<span style="color:#c0392b">pas encore téléchargé</span>'}</div>
+        <div>Envois en attente : <strong>${pend}</strong>${bad ? ` · <span style="color:#c0392b">${bad} refusé(s)</span>` : ''}</div>
+        <div class="muted" style="margin-top:6px">Le stock affiché hors ligne est celui de la dernière mise à jour. Chaque saisie est envoyée dans l'ordre au retour du réseau, une seule fois.</div>
+        <div id="off-msg"></div>
+        <button class="primary" id="off-sync" style="width:100%;margin-top:10px" ${state.offline ? 'disabled' : ''}>↻ Mettre à jour les données hors ligne</button>
+        ${q.length ? '<button class="ghost" id="off-queue" style="width:100%;margin-top:8px">Voir les envois en attente</button>' : ''}
+        <button class="ghost" id="off-close" style="width:100%;margin-top:8px">Fermer</button>`;
+      sheet.querySelector('#off-close').onclick = close;
+      const qb = sheet.querySelector('#off-queue'); if (qb) qb.onclick = () => { close(); openQueueSheet(); };
+      sheet.querySelector('#off-sync').onclick = async (ev) => {
+        ev.target.disabled = true; ev.target.textContent = 'Téléchargement…';
+        try { await prepareOffline(true); showToast('✓ Données hors ligne à jour'); } catch (e) { showToast(e.message, true); }
+        draw();
+      };
+    };
+    draw();
+  }
+  window.addEventListener('online', () => { syncQueue(); setTimeout(() => prepareOffline(false), 4000); });
   setInterval(() => { if (!document.hidden && state.token && queueFor().some((x) => !x.error)) syncQueue(); }, 45000);
   setTimeout(() => { updateNetBar(); syncQueue(); }, 3000);
+  setTimeout(() => prepareOffline(false), 8000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(() => prepareOffline(false), 3000); });
 
   // ---- Data used by the app ---------------------------------------------------------
   // 1. Native (Android app): the phone's own per-app counters, which include everything the app
@@ -939,6 +1049,7 @@
       can('maintenance.view') || can('di.create') ? tabButton('maintenance', '🔧', 'Maintenance') : '',
       can('atelier.view') ? tabButton('atelier', '🏭', 'Atelier') : '',
       can('parc.view') ? tabButton('parc', '🚜', 'Parc') : '',
+      can('outillage.use') ? tabButton('outillage', '🛠️', 'Outillage') : '',
       FEU.some(can) ? tabButton('feuillard', '🧱', 'Feuillard') : ''
     ].filter(Boolean);
     if (isAdmin()) {
@@ -1000,11 +1111,12 @@
     if (state.tab === 'brm') return renderHub('brm', { new: renderBrm, pending: (r) => renderPending(r, 'brm'), history: (r) => renderHistorique(r, 'brm') });
     if (state.tab === 'da') return renderHub('da', { review: renderDaReview, new: renderDa, mine: renderDaMine });
     if (state.tab === 'atelier') return renderHub('atelier', { open: (r) => renderAtelierList(r, 'open'), solde: (r) => renderAtelierList(r, 'solde') });
-    if (state.tab === 'maintenance') return renderHub('maintenance', { di: renderMaintDi, new: renderMaintNew, ot: renderMaintOt, agenda: renderMaintAgenda, cpt: (r) => renderMaintCompteurs(r, 'autres') });
+    if (state.tab === 'maintenance') return renderHub('maintenance', { di: renderMaintDi, new: renderMaintNew, ot: renderMaintOt, agenda: renderMaintAgenda, cpt: (r) => renderMaintCompteurs(r, 'autres'), kpi: renderMaintKpi });
     if (state.tab === 'achats') return renderHub('achats', { synth: renderAchatsSynth, cmd: renderAchatsCmd, bl: renderAchatsBl, fac: renderAchatsFac });
-    if (state.tab === 'analyse') return renderHub('analyse', { min: renderStockMin, dormant: renderStockDormant, valeur: renderStockValeur });
+    if (state.tab === 'analyse') return renderHub('analyse', { min: renderStockMin, dormant: renderStockDormant, cmp: renderStockCmp, valeur: renderStockValeur });
     if (state.tab === 'parc') return renderHub('parc', { conso: renderParcConso, charge: renderParcCharge, cpt: (r) => renderMaintCompteurs(r, 'engins'), cuve: renderParcCuve, bons: renderParcBons, alertes: renderParcAlertes, papiers: renderParcPapiers });
     if (state.tab === 'feuillard') return renderHub('feuillard', { stk: renderFeuStock, mvt: renderFeuMvt, prod: renderFeuProd, qual: renderFeuQual, rend: renderFeuRend, dech: renderFeuDechet, arr: renderFeuArrets, cau: renderFeuCauses });
+    if (state.tab === 'outillage') return renderOutillage(document.getElementById('main'));
     if (state.tab === 'reception') return renderReception();
     if (state.tab === 'users') return renderUsers();
   }
@@ -1017,9 +1129,9 @@
     brm: [['new', 'Nouveau', 'brm.create'], ['pending', 'À valider', 'brm.validate'], ['history', 'Historique', 'brm.validate']],
     da: [['review', 'À traiter', 'da.review'], ['new', 'Nouvelle', 'da.create'], ['mine', 'Mes demandes', 'da.create']],
     atelier: [['open', 'OF à solder', null], ['solde', 'Soldés', null]],
-    maintenance: [['di', 'Demandes', 'maintenance.view'], ['new', 'Nouvelle DI', 'di.create'], ['ot', 'OT', 'maintenance.view'], ['agenda', 'Agenda', 'maintenance.view'], ['cpt', 'Compteurs', 'maintenance.view']],
+    maintenance: [['di', 'Demandes', 'maintenance.view'], ['new', 'Nouvelle DI', 'di.create'], ['ot', 'OT', 'maintenance.view'], ['agenda', 'Agenda', 'maintenance.view'], ['cpt', 'Compteurs', 'maintenance.view'], ['kpi', 'Indicateurs', 'maintenance.kpi']],
     achats: [['synth', 'Synthèse', null], ['cmd', 'Commandes', null], ['bl', 'BL', null], ['fac', 'Factures', null]],
-    analyse: [['min', 'Sous minimum', 'stock.insight'], ['dormant', 'Dormant', 'stock.insight'], ['valeur', 'Valeur', 'stock.valuation']],
+    analyse: [['min', 'Sous minimum', 'stock.insight'], ['dormant', 'Dormant', 'stock.insight'], ['cmp', 'Entrées / sorties', 'stock.insight'], ['valeur', 'Valeur', 'stock.valuation']],
     feuillard: [['stk', 'Stock', null], ['mvt', 'Mouvements', 'feuillard.write'], ['prod', 'Production', 'feuillard.production'], ['qual', 'Qualité', 'feuillard.qualite'], ['rend', 'Rendement', 'feuillard.stats'], ['dech', 'Déchet', 'feuillard.stats'], ['arr', 'Arrêts', 'feuillard.stats'], ['cau', 'Causes', 'feuillard.stats']],
     parc: [['conso', 'Consommation', null], ['charge', 'Charge', 'money.view'], ['cpt', 'Compteurs engins', 'maintenance.view'], ['cuve', 'Cuve', 'parc.cuve'], ['bons', 'Bons', null], ['alertes', 'Alertes', null], ['papiers', 'Papiers', null]]
   };
@@ -1272,6 +1384,43 @@
     root.querySelector('#ot-search').oninput = debounce((e) => { state.otF.search = e.target.value.trim(); load(); }, 300);
     load();
   }
+  // Planned crew of an OT (lines of the desktop's scheduling screen). Needs the network: it checks the other OTs' slots.
+  const slotText = (l) => { if (!l.debut || !l.fin) return 'créneau incomplet'; const a = new Date(l.debut), z = new Date(l.fin); const hm = (d) => String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0'); return `${String(a.getUTCDate()).padStart(2, '0')}/${String(a.getUTCMonth() + 1).padStart(2, '0')} ${hm(a)}–${hm(z)}`; };
+  function crewSection(o) {
+    const lines = o.ressources || []; if (!lines.length) return '';
+    const edit = !!o.can_assign, off = state.offline;
+    return `<h3>Équipe prévue</h3>${edit && off ? '<div class="muted">Hors ligne : l\'affectation demande le réseau.</div>' : ''}
+      ${lines.map((l) => `<div class="card" style="padding:8px;margin:6px 0"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div><strong>${escapeHtml(l.fonction)}</strong> <span class="muted">${l.affectes.length}/${l.requis} · ${slotText(l)}</span></div>
+        ${edit && l.affectes.length < l.requis ? `<button type="button" class="ghost" data-add="${l.id}" ${off ? 'disabled' : ''}>Ajouter</button>` : ''}</div>
+        ${l.affectes.map((a) => `<div class="line-item"><div class="line-name">${escapeHtml(a.nom || '—')}</div>${edit ? `<button type="button" class="ghost" data-rm="${a.id}" ${off ? 'disabled' : ''} title="Retirer">✕</button>` : ''}</div>`).join('')}
+        <div id="crew-box-${l.id}"></div></div>`).join('')}<div id="crew-err" class="error"></div>`;
+  }
+  function bindCrew(sheet, o, id, close) {
+    const err = (m) => { const e = sheet.querySelector('#crew-err'); if (e) e.textContent = m || ''; };
+    const reopen = () => { close(); openOtSheet(id); };
+    sheet.querySelectorAll('[data-rm]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('Retirer cet intervenant du créneau ?')) return; b.disabled = true; err('');
+        try { await api(`/maintenance/ot/affectations/${b.dataset.rm}`, { method: 'DELETE' }); showToast('Intervenant retiré'); reopen(); } catch (e) { err(e.message); b.disabled = false; }
+      };
+    });
+    sheet.querySelectorAll('[data-add]').forEach((b) => {
+      b.onclick = async () => {
+        const rid = Number(b.dataset.add); err(''); const box = sheet.querySelector(`#crew-box-${rid}`); box.innerHTML = '<div class="muted">Recherche des intervenants libres…</div>';
+        try {
+          const d = await api(`/maintenance/ot/ressources/${rid}/candidats`, { fresh: true });
+          if (!d.candidats.length) { box.innerHTML = '<div class="muted">Aucun intervenant libre sur ce créneau.</div>'; return; }
+          box.innerHTML = `<div style="display:flex;gap:6px;margin-top:6px"><select id="crew-pick" style="flex:1">${d.candidats.map((c) => `<option value="${c.id}">${escapeHtml(c.nom)}</option>`).join('')}</select><button type="button" id="crew-go">Affecter</button></div>`;
+          box.querySelector('#crew-go').onclick = async () => {
+            const go = box.querySelector('#crew-go'); go.disabled = true; err('');
+            try { await api(`/maintenance/ot/${id}/affectations`, { method: 'POST', body: { id_ressource_fonction: rid, id_intervenant: Number(box.querySelector('#crew-pick').value) } }); showToast('✓ Intervenant affecté'); reopen(); }
+            catch (e) { err(e.message); go.disabled = false; }
+          };
+        } catch (e) { box.innerHTML = ''; err(e.message); }
+      };
+    });
+  }
+
   async function openOtSheet(id) {
     const { sheet, close } = openSheet('<div class="empty">Chargement…</div>');
     try {
@@ -1287,6 +1436,7 @@
         ${o.commentaire ? `<p style="margin:8px 0">${escapeHtml(o.commentaire)}</p>` : ''}
         <h3>Intervenants</h3>
         ${o.intervenants.map((s) => `<div class="line-item"><div class="line-name">${escapeHtml(s.nom || '—')}</div><span>${s.heures} h${money ? ' · ' + fmtMoney0(s.cout) : ''}</span></div>`).join('') || '<div class="muted">Aucun</div>'}
+        ${crewSection(o)}
         <h3>Pièces sorties</h3>
         ${o.pieces.map((p) => `<div class="line-item"><div class="line-name">${escapeHtml(p.designation)}<br><span class="muted">${escapeHtml(p.code)} · ${frDate(p.date)}</span></div><span>× ${fmtQty(p.quantite)}${money ? ' · ' + fmtMoney0(p.cout) : ''}</span></div>`).join('') || '<div class="muted">Aucune</div>'}
         <h3>Notes</h3>
@@ -1299,9 +1449,10 @@
         const texte = sheet.querySelector('#ot-note').value.trim(); const msg = sheet.querySelector('#ot-msg');
         if (!texte) { msg.innerHTML = `<div class="error">${cloture ? 'Expliquez brièvement ce qui a été fait.' : 'Écrivez une note.'}</div>`; return; }
         if (cloture && !confirm("Envoyer la demande de clôture aux responsables maintenance ? L'OT sera clôturé sur le poste de bureau.")) return;
-        try { await api(`/maintenance/ot/${id}/note`, { method: 'POST', body: { texte, cloture } }); showToast(cloture ? 'Demande de clôture envoyée' : 'Note ajoutée'); close(); openOtSheet(id); }
+        try { const sent = await postOrQueue({ path: `/maintenance/ot/${id}/note`, kind: 'ot', label: cloture ? `Demande de clôture OT ${id}` : `Note sur OT ${id}`, body: { texte, cloture } }); if (!sent.queued) showToast(cloture ? 'Demande de clôture envoyée' : 'Note ajoutée'); close(); if (!sent.queued) openOtSheet(id); }
         catch (e) { msg.innerHTML = `<div class="error">${escapeHtml(e.message)}</div>`; }
       };
+      bindCrew(sheet, o, id, close);
       const add = sheet.querySelector('#ot-add'), req = sheet.querySelector('#ot-req');
       if (add) { add.onclick = () => post(false); req.onclick = () => post(true); }
     } catch (e) { sheet.innerHTML = `<div class="error">${escapeHtml(e.message)}</div><button class="ghost" id="ot-close" style="width:100%">Fermer</button>`; }
@@ -1325,6 +1476,31 @@
       box.innerHTML = `<div class="muted" style="margin-bottom:6px">${d.depasses} dépassé(s) · ${d.proches} proche(s) · ${d.compteurs.length} plan(s)</div>` + d.compteurs.map(row).join('');
       box.querySelectorAll('[data-e]').forEach((r2) => { r2.onclick = () => openEnginSheet(Number(r2.dataset.e)); });
     } catch (e) { box.innerHTML = `<div class="error">${escapeHtml(e.message)}</div>`; }
+  }
+
+  // Reliability indicators (same formulas as the desktop): MTBF, MTTR, availability per equipment / sub-equipment / organe.
+  const KPI_LEVELS = [['equipement', 'Équipement'], ['sous', 'Sous-équipement'], ['organe', 'Organe']];
+  async function renderMaintKpi(root) {
+    const P = mPeriod('kpi', 365); state.kpiF = state.kpiF || { niveau: 'equipement', search: '' };
+    root.innerHTML = periodCard('kpi') + `<div class="card" style="padding:10px"><div class="segmented" style="margin-top:0">${KPI_LEVELS.map(([k, l]) => `<button type="button" data-niv="${k}" class="${state.kpiF.niveau === k ? 'selected' : ''}">${l}</button>`).join('')}</div>
+      <input id="kpi-search" placeholder="Code ou désignation…" value="${escapeHtml(state.kpiF.search)}" style="margin-top:8px" /></div>
+      <div id="kpi-body"><div class="card"><div class="empty">Chargement…</div></div></div>`;
+    bindPeriod(root, 'kpi', () => renderMaintKpi(root));
+    root.querySelectorAll('[data-niv]').forEach((b) => { b.onclick = () => { state.kpiF.niveau = b.dataset.niv; renderMaintKpi(root); }; });
+    root.querySelector('#kpi-search').oninput = debounce((e) => { state.kpiF.search = e.target.value.trim(); load(); }, 400);
+    const box = root.querySelector('#kpi-body');
+    const dash = (v, d = 2) => (v == null ? '-' : fmtN(v, d));
+    async function load() {
+      try {
+        const d = await api(`/maintenance/indicateurs?from=${P.from}&to=${P.to}&niveau=${state.kpiF.niveau}&search=${encodeURIComponent(state.kpiF.search)}`, { fresh: true });
+        box.innerHTML = (d.rows.length ? d.rows.map((r) => `<div class="card" data-k="${r.key}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div style="min-width:0"><div class="name"><strong>${escapeHtml(r.designation)}</strong></div><div class="code">${escapeHtml(r.code)} · ${r.nb} OT corrective(s)</div></div>
+            <div style="text-align:right;white-space:nowrap"><div>MTBF ${dash(r.mtbf)} h</div><div class="muted">Dispo ${r.dispo == null ? '-' : fmtN(r.dispo, 2) + ' %'}</div></div></div>
+          <div class="code" style="margin-top:4px">MTTR ${dash(r.mttr)} h · TTR ${dash(r.ttr)} h · TBF ${dash(r.tbf)} h · λ ${dash(r.lambda, 4)} · µ ${dash(r.mu, 4)}</div></div>`).join('') : '<div class="card"><div class="empty">Aucune OT corrective clôturée sur la période</div></div>')
+          + '<div class="muted" style="padding:4px 4px 12px">Calcul du bureau : OT corrective clôturée. MTBF = (durée totale − temps de réparation) ÷ (nombre d\'OT − 1) ; disponibilité = MTBF ÷ (MTBF + MTTR). Une seule OT ne donne pas de MTBF (« - »). Les plus fragiles (MTBF le plus bas) d\'abord. Durées en heures.</div>';
+      } catch (e) { box.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; }
+    }
+    load();
   }
 
   // Agenda ---------------------------------------------------------------------
@@ -1539,6 +1715,31 @@
       root.querySelector('#sd').innerHTML = d.articles.length ? `<div class="muted" style="margin-bottom:6px">Sans sortie depuis ${d.jours} jours${d.total != null ? ' · valeur immobilisée <strong>' + fmtMoney0(d.total) + '</strong>' : ''}</div>` + d.articles.map((a) => `<div class="article-row"><div style="min-width:0"><div class="name">${escapeHtml(a.designation)}</div><div class="code">${escapeHtml(a.code)} · stock ${fmtQty(a.stock)} · ${a.derniere_sortie ? 'dernière sortie ' + frDate(a.derniere_sortie) : 'jamais sorti'}</div></div>${a.valeur != null ? `<strong>${fmtMoney0(a.valeur)}</strong>` : ''}</div>`).join('') : '<div class="empty">Aucun stock dormant</div>';
     } catch (e) { root.querySelector('#sd').innerHTML = `<div class="error">${escapeHtml(e.message)}</div>`; }
   }
+  // Entered at the magasin (received / delivery notes) against issued (BSM) and returned (BRM), per article. Quantities only.
+  async function renderStockCmp(root) {
+    const P = mPeriod('cmp', 30); state.cmpQ = state.cmpQ || ''; state.cmpMode = state.cmpMode || 'tous';
+    root.innerHTML = periodCard('cmp') + `<div class="card" style="padding:10px"><div class="segmented" style="margin:0 0 8px">${[['tous', 'Tous les mouvements'], ['non_utilises', 'Achetés non utilisés']].map(([k, l]) => `<button type="button" data-mode="${k}" class="${state.cmpMode === k ? 'selected' : ''}">${l}</button>`).join('')}</div><input id="cmp-search" placeholder="Code ou désignation…" value="${escapeHtml(state.cmpQ)}" /></div><div id="cmp-body"><div class="card"><div class="empty">Chargement…</div></div></div>`;
+    bindPeriod(root, 'cmp', () => renderStockCmp(root));
+    root.querySelectorAll('[data-mode]').forEach((b) => { b.onclick = () => { state.cmpMode = b.dataset.mode; renderStockCmp(root); }; });
+    root.querySelector('#cmp-search').oninput = debounce((e) => { state.cmpQ = e.target.value.trim(); load(); }, 400);
+    const box = root.querySelector('#cmp-body');
+    async function load() {
+      try {
+        const d = await api(`/stock-insight/comparaison?from=${P.from}&to=${P.to}&mode=${state.cmpMode}&search=${encodeURIComponent(state.cmpQ)}`, { fresh: true });
+        const sg = (v) => (v > 0 ? '+' : '') + fmtQty(v);
+        const T = d.totaux;
+        box.innerHTML = (d.rows.length ? `<div class="card"><strong>Total</strong> · Reçu ${fmtQty(T.recu)} · Acheté (BL) ${fmtQty(T.achete)} · Sorti ${fmtQty(T.sorti)} · Retours ${fmtQty(T.retourne)} · Solde <strong>${sg(T.solde)}</strong></div>`
+          + d.rows.map((r) => `<div class="card" data-a="${r.id}"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div style="min-width:0"><div class="name"><strong>${escapeHtml(r.designation)}</strong></div><div class="code">${escapeHtml(r.code)} · stock ${fmtQty(r.stock)}</div></div>
+            <div style="text-align:right;white-space:nowrap">${pill('Solde ' + sg(r.solde), r.solde < 0)}</div></div>
+            <div class="code" style="margin-top:4px">Reçu ${fmtQty(r.recu)} · Acheté (BL) ${fmtQty(r.achete)} · Sorti ${fmtQty(r.sorti)} · Retours ${fmtQty(r.retourne)}</div></div>`).join('')
+          + (d.tronque ? '<div class="muted" style="padding:4px">Liste limitée aux 500 premiers articles : réduisez la période ou cherchez un article.</div>' : '')
+          : `<div class="card"><div class="empty">${state.cmpMode === 'non_utilises' ? 'Tout ce qui a été acheté ou reçu sur la période a été utilisé.' : 'Aucun mouvement sur la période.'}</div></div>`)
+          + (state.cmpMode === 'non_utilises' ? '<div class="muted" style="padding:4px">Articles reçus ou achetés sur la période et sans aucune sortie (BSM) depuis le début de la période jusqu\'à aujourd\'hui.</div>' : '')
+          + '<div class="muted" style="padding:4px 4px 12px">Reçu = quantité en bon état reçue au magasin (réceptions). Acheté (BL) = bons de livraison fournisseur, donné à titre de comparaison. Sorti = BSM. Retours = BRM. Solde = Reçu + Retours − Sorti. Les entrées manuelles de stock ne sont pas comptées.</div>';
+      } catch (e) { box.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; }
+    }
+    load();
+  }
   async function renderStockValeur(root) {
     root.innerHTML = '<div class="card" id="sv"><div class="empty">Chargement…</div></div>';
     try {
@@ -1637,6 +1838,7 @@
       saveSession();
       render();
       registerPushNotifications();
+      setTimeout(() => prepareOffline(true), 1500);
     } catch (e) {
       errBox.textContent = e.message;
     }
@@ -1667,7 +1869,7 @@
       try {
         const data = await api('/auth/set-password', { method: 'POST', body: { login, password: p1, remember } });
         state.token = data.token; state.user = data.user; state.perms = data.permissions || null;
-        saveSession(); render(); registerPushNotifications();
+        saveSession(); render(); registerPushNotifications(); setTimeout(() => prepareOffline(true), 1500);
       } catch (e) { err.textContent = e.message; }
     };
     document.getElementById('fl-save').onclick = go;
@@ -1771,8 +1973,10 @@
         <button class="ghost" id="data-toggle">${on ? 'Désactiver' : 'Activer'}</button>
       </div>
       <button class="ghost" id="data-refresh" style="width:100%;margin-top:6px">↻ Actualiser maintenant</button>
+      <button class="ghost" id="data-offline" style="width:100%;margin-top:6px">📴 Mode hors ligne</button>
       <button class="ghost" id="data-usage" style="width:100%;margin-top:6px">📊 Données utilisées</button>`;
     box.querySelector('#data-usage').onclick = openUsageSheet;
+    box.querySelector('#data-offline').onclick = openOfflineSheet;
     box.querySelector('#data-toggle').onclick = () => {
       try { localStorage.setItem('gmao_data_saver', on ? '0' : '1'); } catch (e) {}
       drawDataCard();
@@ -2228,8 +2432,7 @@
     const btn = document.getElementById('submit-da');
     btn.disabled = true;
     try {
-      await api('/da', {
-        method: 'POST',
+      const sent = await postOrQueue({ path: '/da', kind: 'da', label: `Demande d'achat (${state.daLines.length} article(s))`,
         body: {
           delai, periode,
           ...(dem ? { id_demandeur: Number(dem.value) } : {}),
@@ -2240,8 +2443,8 @@
           }))
         }
       });
-      showToast('✓ Demande d\'achat envoyée');
-      okBox.textContent = 'Demande envoyée.';
+      if (!sent.queued) showToast('✓ Demande d\'achat envoyée');
+      okBox.textContent = sent.queued ? 'Demande gardée sur le téléphone, elle partira au retour du réseau.' : 'Demande envoyée.';
       state.daLines = [];
       state.sub.da = 'mine';   // show the request in the list right away
       renderTab();
@@ -2732,7 +2935,7 @@
           const msg = card.querySelector('.cv-msg'); const litres = card.querySelector('.cv-l').value;
           if (litres === '' || !(Number(litres) >= 0)) { msg.innerHTML = '<div class="error">Saisissez les litres mesurés.</div>'; return; }
           if (!confirm('Enregistrer ' + litres + ' L mesurés ?')) return;
-          try { await api('/carburant/cuve', { method: 'POST', body: { id_article: Number(card.dataset.a), litres: Number(litres), date: card.querySelector('.cv-d').value, note: card.querySelector('.cv-n').value } }); showToast('Contrôle enregistré'); renderParcCuve(root); }
+          try { const sent = await postOrQueue({ path: '/carburant/cuve', kind: 'cuve', label: `Contrôle de cuve (${litres} L)`, body: { id_article: Number(card.dataset.a), litres: Number(litres), date: card.querySelector('.cv-d').value, note: card.querySelector('.cv-n').value } }); if (!sent.queued) showToast('Contrôle enregistré'); renderParcCuve(root); }
           catch (e) { msg.innerHTML = `<div class="error">${escapeHtml(e.message)}</div>`; }
         };
       });
@@ -3003,9 +3206,9 @@
           if (qt > of.reste + 1e-4) { err.textContent = `Maximum : ${fmtQty(of.reste)}.`; return; }
           goEl.disabled = true;
           try {
-            const r = await api(`/atelier/of/${idOf}/receptions`, { method: 'POST', body: { qt, date: sheet.querySelector('#of-date').value } });
+            const sent = await postOrQueue({ path: `/atelier/of/${idOf}/receptions`, kind: 'of', label: `Réception OF ${idOf} (${qt})`, body: { qt, date: sheet.querySelector('#of-date').value } });
             changed = true;
-            showToast(r.etat === 'Soldé' ? '✓ OF soldé' : '✓ Réception enregistrée (partiellement soldé)');
+            if (!sent.queued) showToast(sent.out.etat === 'Soldé' ? '✓ OF soldé' : '✓ Réception enregistrée (partiellement soldé)');
             draw();
           } catch (e) { err.textContent = e.message; goEl.disabled = false; }
         };
@@ -3418,6 +3621,63 @@
   }
 
   // ---- Reception tab ---------------------------------------------------
+  // Outillage: tool check-out / return (same rules as the desktop; both work offline, queued) -------------------
+  const lastInter = () => { try { return localStorage.getItem('gmao_tool_inter') || ''; } catch (e) { return ''; } };
+  const nowHm = () => { const d = new Date(); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+  async function renderOutillage(root) {
+    state.toolQ = state.toolQ || { taken: new Set(), back: new Set() };   // actions kept on the phone, not yet sent
+    root.innerHTML = '<div class="card"><div class="empty">Chargement…</div></div>';
+    let d;
+    try { d = await api('/outillage', { fresh: true }); } catch (e) { root.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; return; }
+    const libres = d.libres.filter((x) => !state.toolQ.taken.has(x.id));
+    const day = (v) => (v ? String(v).slice(8, 10) + '/' + String(v).slice(5, 7) : '');
+    root.innerHTML = `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><strong>${libres.length}</strong> libre(s) · <strong>${d.sortis.length}</strong> sorti(s)</div><button id="tl-new" type="button">Sortir un outil</button></div></div>
+      ${d.sortis.map((x) => { const wait = state.toolQ.back.has(x.id); return `<div class="card"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div style="min-width:0"><div class="name"><strong>${escapeHtml(x.designation)}</strong></div>
+        <div class="code">${escapeHtml(x.code || '')} · ${escapeHtml(x.nom)}</div><div class="muted">Depuis le ${day(x.date_debut)} à ${escapeHtml(x.heure_debut || '')}${x.n_ot ? ' · OT ' + escapeHtml(x.n_ot) : ''}${x.commentaire ? ' · ' + escapeHtml(x.commentaire) : ''}</div></div>
+        ${wait ? pill('Retour en attente d\'envoi') : `<button type="button" data-sortie="${x.id}" data-name="${escapeHtml(x.designation)}">Rendre</button>`}</div></div>`; }).join('') || '<div class="card"><div class="empty">Aucun outil sorti.</div></div>'}
+      <div class="card"><h3 style="margin-top:0">Outils libres</h3>${libres.map((x) => `<div class="code" style="padding:3px 0">${escapeHtml((x.code ? x.code + ' · ' : '') + x.designation)}</div>`).join('') || '<div class="empty">Aucun outil libre.</div>'}</div>
+      <div class="card"><h3 style="margin-top:0">Rendus (30 derniers jours)</h3>${d.retours.map((x) => `<div class="code" style="padding:3px 0">${escapeHtml(x.designation)} · ${escapeHtml(x.nom)} · ${day(x.date_debut)} ${escapeHtml(x.heure_debut || '')} → ${day(x.date_fin)} ${escapeHtml(x.heure_fin || '')}</div>`).join('') || '<div class="empty">Rien.</div>'}</div>`;
+    root.querySelectorAll('[data-sortie]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm(`Rendre « ${b.dataset.name} » maintenant ?`)) return;
+        b.disabled = true;
+        try {
+          const r = await postOrQueue({ path: `/outillage/${b.dataset.sortie}/retour`, kind: 'outillage', label: `Retour d'outil ${b.dataset.name}`, body: { date: isoDate(), heure: nowHm() } });
+          if (r.queued) state.toolQ.back.add(Number(b.dataset.sortie)); else showToast('✓ Outil rendu');
+        } catch (e) { showToast(e.message, true); }
+        renderOutillage(root);
+      };
+    });
+    root.querySelector('#tl-new').onclick = () => openToolSheet(root, libres);
+  }
+  async function openToolSheet(root, libresShown) {
+    const { sheet, close } = openSheet('<div class="empty">Chargement…</div>');
+    let o;
+    try { o = await api('/outillage/options', { fresh: true }); } catch (e) { sheet.innerHTML = `<div class="error">${escapeHtml(e.message)}</div><button type="button" class="ghost" id="tl-x">Fermer</button>`; sheet.querySelector('#tl-x').onclick = close; return; }
+    const outils = o.outils.filter((x) => !state.toolQ.taken.has(x.id)); const last = lastInter();
+    sheet.innerHTML = `<h2 style="margin-top:0">Sortir un outil</h2>
+      <label class="muted">Outil<select id="tl-outil">${outils.map((x) => `<option value="${x.id}">${escapeHtml((x.code ? x.code + ' · ' : '') + x.designation)}</option>`).join('')}</select></label>
+      <label class="muted">Intervenant<select id="tl-inter">${o.intervenants.map((x) => `<option value="${x.id}" ${String(x.id) === last ? 'selected' : ''}>${escapeHtml(x.nom)}</option>`).join('')}</select></label>
+      <label class="muted">N° OT (facultatif)<input id="tl-ot" maxlength="50" /></label>
+      <label class="muted">Commentaire (facultatif)<input id="tl-com" maxlength="200" /></label>
+      <div id="tl-err" class="error"></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="ghost" id="tl-cancel">Annuler</button><button type="button" id="tl-go" style="flex:1">Sortir</button></div>`;
+    const $ = (s) => sheet.querySelector(s);
+    $('#tl-cancel').onclick = close;
+    $('#tl-go').onclick = async () => {
+      const id_outil = Number($('#tl-outil').value), id_intervenant = Number($('#tl-inter').value);
+      if (!id_outil || !id_intervenant) { $('#tl-err').textContent = 'Choisissez un outil et un intervenant.'; return; }
+      $('#tl-err').textContent = ''; $('#tl-go').disabled = true;
+      const name = $('#tl-outil').selectedOptions[0].textContent.replace(/^.*· /, '');
+      try {
+        const r = await postOrQueue({ path: '/outillage/sortie', kind: 'outillage', label: `Sortie d'outil ${name}`, body: { id_outil, id_intervenant, date: isoDate(), heure: nowHm(), commentaire: $('#tl-com').value.trim(), n_ot: $('#tl-ot').value.trim() } });
+        try { localStorage.setItem('gmao_tool_inter', String(id_intervenant)); } catch (e) { /* ignore */ }
+        if (r.queued) state.toolQ.taken.add(id_outil); else showToast('✓ Outil sorti');
+        close(); renderOutillage(root);
+      } catch (e) { $('#tl-err').textContent = e.message; $('#tl-go').disabled = false; }
+    };
+  }
+
   async function renderReception() {
     const main = document.getElementById('main');
     main.innerHTML = `
@@ -3526,9 +3786,9 @@
       return;
     }
     try {
-      await api('/reception', { method: 'POST', body: { id_commande: idCommande, lines } });
-      okBox.textContent = 'Réception enregistrée.';
-      showToast('✓ Réception validée avec succès');
+      const sent = await postOrQueue({ path: '/reception', kind: 'reception', label: `Réception commande ${idCommande} (${lines.length} article(s))`, body: { id_commande: idCommande, lines } });
+      okBox.textContent = sent.queued ? 'Réception gardée sur le téléphone, elle partira au retour du réseau.' : 'Réception enregistrée.';
+      if (!sent.queued) showToast('✓ Réception validée avec succès');
       renderReception();
     } catch (e) {
       errBox.textContent = e.message;
@@ -3673,12 +3933,9 @@
       return;
     }
     try {
-      const result = await api('/brm', {
-        method: 'POST',
-        body: { type_retour, type_stock, n_bsm: state.brmSource.id, lines }
-      });
-      okBox.textContent = 'Retour enregistré.';
-      showToast(result.pending ? '⏳ Retour enregistré, en attente de validation' : '✓ Retour validé avec succès');
+      const sent = await postOrQueue({ path: '/brm', kind: 'brm', label: `Retour de stock (${lines.length} article(s))`, body: { type_retour, type_stock, n_bsm: state.brmSource.id, lines } });
+      okBox.textContent = sent.queued ? 'Retour gardé sur le téléphone, il partira au retour du réseau.' : 'Retour enregistré.';
+      if (!sent.queued) showToast(sent.out.pending ? '⏳ Retour enregistré, en attente de validation' : '✓ Retour validé avec succès');
       renderBrm(); // back to the source list, refreshed with updated remaining quantities
     } catch (e) {
       errBox.textContent = e.message;
