@@ -91,7 +91,7 @@ router.get('/valorisation', async (req, res) => {
 //   achete   = quantity on supplier delivery notes (livraison_article), shown beside it, not added to it
 //   sorti    = BSM issues (bsm_article)          retourne = BRM returns (brm_article), a separate column
 //   solde    = recu + retourne - sorti, worst (most negative) first. Manual stock entries are not counted.
-router.get('/comparaison', async (req, res) => {
+async function comparaison(req, res) {
   const p = period(req, 30);
   if (p.error) return res.status(400).json({ error: p.error });
   const LIMIT = 500; const search = String(req.query.search || '').trim();
@@ -126,7 +126,8 @@ router.get('/comparaison', async (req, res) => {
     console.error('stock comparaison error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
   }
-});
+}
+router.get('/comparaison', comparaison);
 
 router.get('/mouvements/:id', async (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
@@ -147,3 +148,4 @@ router.get('/mouvements/:id', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.comparaison = comparaison;   // also served without login on the office network (see server.js, /api/pc/comparaison)

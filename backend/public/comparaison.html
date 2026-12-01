@@ -18,18 +18,11 @@
   th { position:sticky; top:0; background:var(--panel); cursor:pointer; user-select:none; font-size:12px; color:var(--mute) } th.on { color:var(--ink) }
   td:nth-child(2) { white-space:normal; min-width:240px } tr.tot td { font-weight:600; background:var(--bg) }
   .neg { color:var(--bad); font-weight:600 } .pos { color:var(--good) } .note,.msg { color:var(--mute); font-size:12px; margin:8px 2px } .err { color:var(--bad); margin:8px 2px }
-  #login { max-width:340px; margin:60px auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; display:flex; flex-direction:column; gap:10px }
   [hidden] { display:none !important } .spacer { flex:1 }
   @media print { header button, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
-<header><h1>Magasin · Entrées / sorties</h1><span id="who" class="msg"></span><button id="logout" hidden>Déconnexion</button></header>
-<form id="login" hidden>
-  <strong>Connexion</strong>
-  <label>Identifiant<input id="lg" autocomplete="username" required></label>
-  <label>Mot de passe<input id="pw" type="password" autocomplete="current-password"></label>
-  <div id="lerr" class="err"></div><button class="primary">Se connecter</button>
-</form>
-<main id="app" hidden>
+<header><h1>Magasin · Entrées / sorties</h1></header>
+<main id="app">
   <div class="bar">
     <label>Du<input type="date" id="from"></label><label>Au<input type="date" id="to"></label>
     <div class="seg"><button type="button" data-mode="tous" class="on">Tous les mouvements</button><button type="button" data-mode="non_utilises">Achetés non utilisés</button></div>
@@ -46,7 +39,6 @@
   const $ = (id) => document.getElementById(id);
   const COLS = [['code', 'Code'], ['designation', 'Désignation'], ['stock', 'Stock'], ['recu', 'Reçu'], ['achete', 'Acheté (BL)'], ['sorti', 'Sorti'], ['retourne', 'Retours'], ['solde', 'Solde']];
   const st = { rows: [], totaux: null, sort: 'solde', dir: 1, mode: 'tous' };
-  const tok = () => { try { return sessionStorage.getItem('gmao_pc_token') || ''; } catch (e) { return ''; } };
   const iso = (d) => d.toISOString().slice(0, 10);
   const num = (v) => Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 });
   const sg = (v) => (v > 0 ? '+' : '') + num(v);
@@ -54,30 +46,14 @@
   const today = new Date(); const start = new Date(today.getTime() - 30 * 864e5);
   $('from').value = iso(start); $('to').value = iso(today);
 
-  function showLogin(msg) { $('login').hidden = false; $('app').hidden = true; $('logout').hidden = true; $('who').textContent = ''; $('lerr').textContent = msg || ''; }
-  function showApp() { $('login').hidden = true; $('app').hidden = false; $('logout').hidden = false; load(); }
-  $('login').onsubmit = async (e) => {
-    e.preventDefault(); $('lerr').textContent = '';
-    try {
-      const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: $('lg').value.trim(), password: $('pw').value }) });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || 'Connexion impossible.');
-      if (d.first_login || !d.token) throw new Error("Ce compte n'a pas encore de mot de passe : choisissez-le d'abord sur le téléphone.");
-      try { sessionStorage.setItem('gmao_pc_token', d.token); sessionStorage.setItem('gmao_pc_user', d.user.login); } catch (x) { /* ignore */ }
-      $('who').textContent = d.user.login; showApp();
-    } catch (x) { $('lerr').textContent = x.message; }
-  };
-  $('logout').onclick = () => { try { sessionStorage.clear(); } catch (e) { /* ignore */ } showLogin(); };
-
   let timer = null;
   async function load() {
     $('err').textContent = ''; $('msg').textContent = 'Chargement…';
     const q = new URLSearchParams({ from: $('from').value, to: $('to').value, mode: st.mode, search: $('q').value.trim() });
     try {
-      const r = await fetch('/api/stock-insight/comparaison?' + q, { headers: { Authorization: 'Bearer ' + tok() } });
-      if (r.status === 401) { showLogin('Session expirée : reconnectez-vous.'); return; }
-      const d = await r.json();
-      if (r.status === 403) throw new Error("Vous n'avez pas le droit « Analyse stock ».");
+      const r = await fetch('/api/pc/comparaison?' + q);
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 403) throw new Error(d.error || "Accès refusé : page réservée au réseau de l'entreprise.");
       if (!r.ok) throw new Error(d.error || 'Erreur.');
       st.rows = d.rows; st.totaux = d.totaux; st.tronque = d.tronque; draw();
       $('msg').textContent = `${d.rows.length} article(s) · du ${d.from} au ${d.to}` + (d.tronque ? ' · liste limitée aux 500 premiers : réduisez la période ou cherchez un article.' : '');
@@ -107,6 +83,6 @@
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `entrees-sorties_${$('from').value}_${$('to').value}${st.mode === 'non_utilises' ? '_non-utilises' : ''}.csv`;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   };
-  if (tok()) { try { $('who').textContent = sessionStorage.getItem('gmao_pc_user') || ''; } catch (e) { /* ignore */ } showApp(); } else showLogin();
+  load();
 })();
 </script></body></html>

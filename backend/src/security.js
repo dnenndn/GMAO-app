@@ -12,6 +12,23 @@ function clientIp(req) {
   return local && cf ? String(cf).split(',')[0].trim() : peer;
 }
 
+// Pages opened without a login: only from the office network. A request that came through the Cloudflare tunnel
+// (the tunnel connects from this PC but adds cf-connecting-ip / x-forwarded-for) or from a public address is refused,
+// unless PC_OPEN_PUBLIC=1 is set in backend/.env.
+const isPrivate = (ip) => {
+  const a = String(ip || '').replace(/^::ffff:/, '');
+  if (a === '::1' || a === '127.0.0.1') return true;
+  const m = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(a); if (!m) return /^f[cd][0-9a-f]{2}:/i.test(a) || /^fe80:/i.test(a);
+  const x = Number(m[1]), y = Number(m[2]);
+  return x === 10 || (x === 192 && y === 168) || (x === 172 && y >= 16 && y <= 31);
+};
+function lanOnly(req, res, next) {
+  if (String(process.env.PC_OPEN_PUBLIC || '') === '1') return next();
+  const proxied = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'];
+  if (!proxied && isPrivate(req.socket && req.socket.remoteAddress)) return next();
+  res.status(403).json({ error: "Cette page sans connexion est réservée au réseau de l'entreprise." });
+}
+
 // ---- rate limiting -------------------------------------------------------------
 // Fixed window counters in memory (one backend process, so this is enough).
 function makeLimiter({ windowMs, max }) {
@@ -83,4 +100,4 @@ function checkSecrets() {
   if (s.length < 24) console.warn('[security] JWT_SECRET is missing or short (< 24 characters): set a long random value in .env.');
 }
 
-module.exports = { clientIp, makeLimiter, apiLimiter, loginBlocked, loginFailed, loginOk, securityHeaders, corsOptions, checkSecrets };
+module.exports = { lanOnly, isPrivate, clientIp, makeLimiter, apiLimiter, loginBlocked, loginFailed, loginOk, securityHeaders, corsOptions, checkSecrets };

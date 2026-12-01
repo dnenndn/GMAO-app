@@ -164,7 +164,11 @@ Run `sql/13_maint_log.sql` once to keep the log of who did what (`app_maint_log`
 
 ## Comparison page for the PC
 
-`http://<backend>:4000/comparaison` (or `https://gmao.ibb.sarl/comparaison`) opens, in the PC browser, the magasin comparison between what came in (receptions, delivery notes), what was issued (BSM) and returned (BRM), with the "Achetés non utilisés" view, sortable columns, search, **CSV export for Excel** and printing. It is the plain file `backend/public/comparaison.html`, served by the backend, with the same login and rights as the phone (`stock.insight`). In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon. Nothing to install.
+`http://<backend>:4000/comparaison` opens, in the PC browser, the magasin comparison between what came in (receptions, delivery notes), what was issued (BSM) and returned (BRM), with the "Achetés non utilisés" view, sortable columns, search, **CSV export for Excel** and printing. It is the plain file `backend/public/comparaison.html`, served by the backend.
+
+**No login.** The page asks for no password. To keep the stock data safe it only answers on the **office network** (private addresses 192.168.x.x, 10.x.x.x, 172.16-31.x.x): a request that comes through the Cloudflare tunnel (`https://gmao.ibb.sarl/comparaison`) or from a public address gets "réservée au réseau de l'entreprise". To open it to the internet too (anybody who knows the address could then read these quantities), add `PC_OPEN_PUBLIC=1` to `backend/.env` and restart. The data behind it is quantities per article only, no prices. The phone app still needs its login (`stock.insight`).
+
+In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon.
 
 ## Offline use on the phone
 

@@ -42,7 +42,7 @@ const { requireAuth } = require('./middleware/auth');
 const { requireFeature, requireAny } = require('./features');
 const daReviewRoutes = require('./routes/daReview');
 const permissionsRoutes = require('./routes/permissions');
-const { apiLimiter, securityHeaders, corsOptions, checkSecrets } = require('./security');
+const { apiLimiter, securityHeaders, corsOptions, checkSecrets, lanOnly } = require('./security');
 
 const app = express();
 
@@ -104,6 +104,8 @@ app.use('/api/permissions', permissionsRoutes);
 app.use('/api/da-review', daReviewRoutes);
 app.use('/api/maintenance', requireAuth, requireAny(['maintenance.view', 'di.create']), maintenanceRoutes);
 app.use('/api/achats', achatsRoutes);
+// The PC comparison page needs no login, but only answers on the office network (security.js lanOnly).
+app.get('/api/pc/comparaison', lanOnly, require('./routes/stockinsight').comparaison);
 app.use('/api/stock-insight', requireAuth, requireAny(['stock.insight', 'stock.valuation']), stockInsightRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 
