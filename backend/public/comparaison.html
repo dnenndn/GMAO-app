@@ -18,11 +18,10 @@
   th { position:sticky; top:0; background:var(--panel); cursor:pointer; user-select:none; font-size:12px; color:var(--mute) } th.on { color:var(--ink) }
   td:nth-child(2) { white-space:normal; min-width:240px } tr.tot td { font-weight:600; background:var(--bg) }
   .neg { color:var(--bad); font-weight:600 } .pos { color:var(--good) } .note,.msg { color:var(--mute); font-size:12px; margin:8px 2px } .err { color:var(--bad); margin:8px 2px }
-  #dep-login { max-width:360px; margin:50px auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; display:flex; flex-direction:column; gap:10px }
   #dep-table th,#dep-table td { text-align:right } #dep-table th:first-child,#dep-table td:first-child { text-align:left; position:sticky; left:0; background:var(--panel); min-width:210px; white-space:normal }
   #dep-table tr.sec td { font-weight:700; background:var(--bg); text-align:left } #dep-table tr.tot td { font-weight:700; background:var(--bg) } #dep-table td.tot { font-weight:600 }
   [hidden] { display:none !important } .spacer { flex:1 }
-  @media print { header nav, #dep-login, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
+  @media print { header nav, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
 <header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav></header>
 <main id="app">
@@ -38,14 +37,7 @@
   <div id="note" class="note"></div>
 </main>
 <main id="dep" hidden>
-  <form id="dep-login" hidden>
-    <strong>Dépenses : connexion</strong>
-    <span class="msg">Les montants d'achats sont réservés aux utilisateurs ayant le droit « Achats ».</span>
-    <label>Identifiant<input id="dep-lg" autocomplete="username" required></label>
-    <label>Mot de passe<input id="dep-pw" type="password" autocomplete="current-password"></label>
-    <div id="dep-lerr" class="err"></div><button class="primary">Se connecter</button>
-  </form>
-  <div id="dep-app" hidden>
+  <div id="dep-app">
     <div class="bar">
       <label>Du<input type="date" id="dep-from"></label><label>Au<input type="date" id="dep-to"></label>
       <label>Année<select id="dep-year"></select></label>
@@ -119,7 +111,6 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const money = (v) => Number(v).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
-  const tok = () => { try { return sessionStorage.getItem('gmao_pc_token') || ''; } catch (e) { return ''; } };
   const D = { tax: 'ttc', niv: 'general', view: 'mois', data: null };
   const y0 = new Date().getFullYear();
   const pad = (n) => String(n).padStart(2, '0'); const ymd = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
@@ -149,27 +140,13 @@
     if (key === 'niv') depLoad(); else draw(); }; }); };
   seg('dep-niv', 'niv'); seg('dep-tax', 'tax'); seg('dep-view', 'view');
 
-  // login (only this tab needs it: it shows money)
-  function showLogin(msg) { $('dep-login').hidden = false; $('dep-app').hidden = true; $('dep-lerr').textContent = msg || ''; }
-  function depOpen() { if (tok()) { $('dep-login').hidden = true; $('dep-app').hidden = false; if (!D.data) depLoad(); } else showLogin(); }
-  $('dep-login').onsubmit = async (e) => {
-    e.preventDefault(); $('dep-lerr').textContent = '';
-    try {
-      const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: $('dep-lg').value.trim(), password: $('dep-pw').value }) });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || 'Connexion impossible.');
-      if (d.first_login || !d.token) throw new Error("Ce compte n'a pas encore de mot de passe : choisissez-le d'abord sur le téléphone.");
-      try { sessionStorage.setItem('gmao_pc_token', d.token); } catch (x) { /* ignore */ }
-      $('dep-pw').value = ''; depOpen();
-    } catch (x) { $('dep-lerr').textContent = x.message; }
-  };
+  function depOpen() { if (!D.data) depLoad(); }
 
   async function depLoad() {
     $('dep-err').textContent = ''; $('dep-msg').textContent = 'Chargement…';
     const q = new URLSearchParams({ from: $('dep-from').value, to: $('dep-to').value, source: $('dep-src').value, niveau: D.niv });
     try {
-      const r = await fetch('/api/achats/depenses?' + q, { headers: { Authorization: 'Bearer ' + tok() } });
-      if (r.status === 401) { try { sessionStorage.removeItem('gmao_pc_token'); } catch (e) { /* ignore */ } D.data = null; showLogin('Session expirée : reconnectez-vous.'); return; }
+      const r = await fetch('/api/pc/depenses?' + q);
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'Erreur.');
       D.data = d; draw();

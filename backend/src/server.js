@@ -106,6 +106,7 @@ app.use('/api/maintenance', requireAuth, requireAny(['maintenance.view', 'di.cre
 app.use('/api/achats', achatsRoutes);
 // The PC comparison page needs no login, but only answers on the office network (security.js lanOnly).
 app.get('/api/pc/comparaison', lanOnly, require('./routes/stockinsight').comparaison);
+app.get('/api/pc/depenses', lanOnly, require('./routes/achats').depenses);
 app.use('/api/stock-insight', requireAuth, requireAny(['stock.insight', 'stock.valuation']), stockInsightRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 

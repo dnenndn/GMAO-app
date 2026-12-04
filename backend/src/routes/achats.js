@@ -348,7 +348,7 @@ function monthsBetween(from, to) {
   while (y < to.getUTCFullYear() || (y === to.getUTCFullYear() && m <= to.getUTCMonth())) { out.push(`${y}-${String(m + 1).padStart(2, '0')}`); m += 1; if (m > 11) { m = 0; y += 1; } }
   return out;
 }
-router.get('/depenses', async (req, res) => {
+async function depenses(req, res) {
   const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
   if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
   if (!['general', 'famille'].includes(niveau)) return res.status(400).json({ error: 'Niveau invalide.' });
@@ -384,8 +384,10 @@ router.get('/depenses', async (req, res) => {
     console.error('achats depenses error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
   }
-});
+}
+router.get('/depenses', depenses);
 
 module.exports = router;
 // Shared with the PC spendings page (routes/depenses.js): same SQL, so both screens always agree.
+module.exports.depenses = depenses;   // also served without login on the office network (server.js, /api/pc/depenses)
 module.exports.synth = { achatSql, consoSql, fuelSql, categoryOf, famName, CATS, SOURCES, r3 };
