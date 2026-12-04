@@ -172,43 +172,15 @@ Run `sql/13_maint_log.sql` once to keep the log of who did what (`app_maint_log`
 
 The second tab of `/comparaison` gives the magasin spendings month by month, **Général** (per category GASOIL / LUBRIFIANT / PIÈCES, achats and consommation) or **Par famille**, between two dates (quick buttons: this month, this year, last year; year list), on the base Livraisons (BL, default), Commandes or Factures. Amounts can be shown TTC, HT or both, month by month or as one total for the period, and exported to Excel (CSV, one file per choice). Like the quantities tab it needs **no login** and only answers on the **office network** (a request through the Cloudflare tunnel is refused unless `PC_OPEN_PUBLIC=1` is set in `backend/.env`; note that this would then expose spending amounts). Data: `GET /api/pc/depenses?from=&to=&source=&niveau=` (the phone uses `/api/achats/depenses`, which needs the login and the `achats.view` right).
 
-**Feuillard** (strapping): the same tab ends with a FEUILLARD block of **quantities** per month (entrées, sorties production, retours, retours fournisseur; per article in "Par famille"). The strapping database holds no price or VAT, so no amount is given for it and it is not in the money totals. If that database is unreachable the money tables still show.
+### PC page: brick plant production (`/briqueterie`)
 
-Speed: the page keeps every answer for 5 minutes, so coming back to a period or view already opened (Général / Par famille, an earlier month) is instant; the other view is fetched in the background. "Actualiser" always asks the server again. TTC / HT and month / total switches never ask the server.
+`http://<backend>:4000/briqueterie` shows, in the PC browser, the daily production recap that is typed by hand into the Excel workbook (sheet `Feuil2`): the last day entered (in orange when days are missing since), the month's kiln output, average per day, sales and B12 breakage rate, wagons out per day and per kiln, output and sales month by month (click a month to open it), the breakage rate per half-month (B12 / H16), the month's day-by-day table, and a **Contrôle de saisie** list of what the reading had to correct (a date typed in the wrong month or twice, a column without a date, a kiln figure that cannot be a wagon count, a day not entered).
 
-VAT rules (same as the desktop, `backend_achat.cs`): HT = quantity x unit price HT x (1 - discount/100); TTC = HT x (1 + TVA/100), with TVA from the article (Gestion de stock > Articles, "TVA (%)") for orders and delivery notes, and from the invoice for the Factures base. An article without TVA counts as 0 %. Fuel issues store only the TTC amount (`engin_sortie_carburant.prix_ttc`): HT is derived with the TVA of the fuel article. The phone "Synthèse" (Magasin > Achats) uses the same rules: one basis at a time (TTC by default, switch to HT).
+Set the file in `backend/.env` and restart:
 
-In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon.
+```
+RECAP_PRODUCTION_FILE=\\SERVEUR\Production\recap 2026.xlsx
+RECAP_PRODUCTION_SHEET=Feuil2
+```
 
-## Offline use on the phone
-
-**Reading.** Every screen already opened keeps its last answer on the phone (IndexedDB, up to ~300 screens, wiped at logout)
-and is shown again without network, with a bar giving the date of the data. The app also downloads, at login and then at
-most every 12 hours (never on mobile data while the data saver is on), a compact **article catalogue**
-(`GET /api/offline/catalog`, same rights as the article search) and the lists needed to fill the forms, so the storekeeper
-can search articles and prepare documents with no network. The stock shown is the one of the last update.
-
-**Writing.** These actions are kept on the phone when the server cannot be reached and sent automatically, in order, when
-it answers again (every request carries a `client_ref`, so a document is never created twice - `sql/09_client_ref.sql`):
-BSM, BRM, DA, DI (with photos), note or closing request on an OT, goods receipt, workshop (OF) receipt, tank check,
-and the Feuillard entries / issues / returns / supplier returns / production / coil measurements, and tool check-out / return (Outillage). If the server refuses the request
-when it is finally sent (for example not enough stock any more) it stays in the queue with the reason (tap the bar).
-
-**Needs the network:** assigning people to an OT's slots (it checks the other OTs), approvals (BSM, BRM, DA), users and rights, editing or deleting something already saved, the daily
-production report, PDF reports, server photos, live stock. Home > "Mode hors ligne" lists this and updates the data on demand.
-
-## Know when the backend is down (external monitor)
-
-A stopped backend cannot send a notification itself, so use a free external monitor:
-
-1. Create an account on UptimeRobot (or Better Stack / Freshping) and add an **HTTP(s) monitor**.
-2. URL: `https://gmao.ibb.sarl/api/health?deep=1` - answers 200 when the web server and both SQL databases work, 503 when the
-   database cannot be reached. Interval: 5 minutes.
-3. Add your phone as an alert contact (e-mail and/or the monitor's mobile app) so you are warned within minutes.
-
-`run-backend-loop.bat` (installed by `install-autostart.bat`) already restarts the backend after a crash; this monitor
-covers a stopped PC, a lost internet connection or a stopped Cloudflare tunnel.
-
-## Xiaomi phones
-
-See `docs/NOTIFICATIONS_XIAOMI.md` (autostart, battery and lock settings so that notifications arrive).
+The backend reads the workbook where it is and never writes to it; it can stay open in Excel. It is read again only when it has been saved (its date or size changed); the page asks every 2 minutes and on **Actualiser**. A CSV export of the sheet (`;` or `,`) works too. The layout expected is the one of `Feuil2`: one block per month with the dates in a "libellés / date" row from column E, the labelled rows under it (Nature du produit, Total Production wg, Sortie four 1 / 2 wg, Total Sortie fours Wg, Total sortie fours pieces with H16 on the next row, vente en pieces emb / vrac), and the "TOTAL SORTIE FOUR … / taux de casse = x %" lines under the block. Stocks are not read. Like the other PC pages it needs **no login** and only answers on the **office network** (`PC_OPEN_PUBLIC=1` opens it to the tunnel too). Data: `GET /api/pc/briqueterie`.

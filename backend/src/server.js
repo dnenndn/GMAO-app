@@ -107,6 +107,8 @@ app.use('/api/achats', achatsRoutes);
 // The PC comparison page needs no login, but only answers on the office network (security.js lanOnly).
 app.get('/api/pc/comparaison', lanOnly, require('./routes/stockinsight').comparaison);
 app.get('/api/pc/depenses', lanOnly, require('./routes/achats').depenses);
+// Brick plant daily recap, read from the hand-filled workbook (RECAP_PRODUCTION_FILE); same no-login, office-network-only rule.
+app.get('/api/pc/briqueterie', lanOnly, require('./recapProduction').handler);
 app.use('/api/stock-insight', requireAuth, requireAny(['stock.insight', 'stock.valuation']), stockInsightRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 
