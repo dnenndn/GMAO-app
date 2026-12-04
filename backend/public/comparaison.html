@@ -170,17 +170,23 @@
         const t = d.totaux[0]; out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] });
       }
     }
+    if (d.feuillard && d.feuillard.length) {
+      out.push({ kind: 'qsec', label: 'FEUILLARD (quantités, aucun prix dans la base feuillard)' });
+      d.feuillard.forEach((r) => out.push({ kind: 'qrow', label: r.label, cells: D.view === 'mois' ? r.qte : [], total: r.total }));
+    }
     return out;
   }
+  const qty = (v) => Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 3 });
   function draw() {
     const d = D.data; if (!d) return;
     const cols = D.view === 'mois' ? d.months : [];
     $('dep-table').querySelector('thead').innerHTML = '<tr><th>' + (d.niveau === 'general' ? 'Catégorie' : 'Famille') + '</th>' + cols.map((m) => `<th>${esc(monthLabel(m))}</th>`).join('') + '<th>Total</th></tr>';
     const span = cols.length + 2;
-    $('dep-table').querySelector('tbody').innerHTML = model().map((r) => r.kind === 'base' || r.kind === 'sec'
+    $('dep-table').querySelector('tbody').innerHTML = model().map((r) => r.kind === 'base' || r.kind === 'sec' || r.kind === 'qsec'
       ? `<tr class="sec"><td colspan="${span}">${esc(r.label)}</td></tr>`
-      : `<tr class="${r.kind === 'tot' ? 'tot' : ''}"><td>${esc(r.label)}</td>${r.cells.map((v) => `<td>${money(v)}</td>`).join('')}<td class="tot">${money(r.total)}</td></tr>`).join('')
+      : `<tr class="${r.kind === 'tot' ? 'tot' : ''}"><td>${esc(r.label)}</td>${r.cells.map((v) => `<td>${r.kind === 'qrow' ? qty(v) : money(v)}</td>`).join('')}<td class="tot">${r.kind === 'qrow' ? qty(r.total) : money(r.total)}</td></tr>`).join('')
       || `<tr><td colspan="${span}" style="text-align:center;color:var(--mute)">Aucune dépense sur la période.</td></tr>`;
+    if (d.feuillard_error) $('dep-err').textContent = d.feuillard_error;
     $('dep-basis-note').textContent = (D.tax === 'both' ? 'Deux blocs : TTC puis HT. ' : `Tous les montants sont en ${D.tax === 'ht' ? 'HT (sans TVA)' : 'TTC (avec TVA)'}. `)
       + "Achats = quantité × prix HT − remise ; TTC avec la TVA de chaque article (TVA de la facture pour la base Factures). Consommation = sorties magasin (BSM) au prix HT de l'article ; gasoil : sorties carburant des engins (montant TTC saisi au bureau, HT déduit avec la TVA du carburant). La période est coupée par mois civil : un mois commencé ou fini en cours de période est compté pour les jours choisis.";
   }
@@ -193,8 +199,8 @@
     const cols = D.view === 'mois' ? d.months : [];
     const lines = [['Ligne'].concat(cols, ['Total'])];
     let sec = '';
-    model().forEach((r) => { if (r.kind === 'base') { lines.push([r.label]); sec = ''; } else if (r.kind === 'sec') sec = r.label === 'ACHATS' ? 'ACHAT' : 'CONSOMMATION';
-      else lines.push([(r.kind === 'row' && sec ? sec + ' · ' : '') + r.label].concat(r.cells.map(num), [num(r.total)])); });
+    model().forEach((r) => { if (r.kind === 'base') { lines.push([r.label]); sec = ''; } else if (r.kind === 'qsec') { sec = 'FEUILLARD (quantité)'; } else if (r.kind === 'sec') { sec = r.label === 'ACHATS' ? 'ACHAT' : 'CONSOMMATION'; }
+      else lines.push([((r.kind === 'row' || r.kind === 'qrow') && sec ? sec + ' · ' : '') + r.label].concat(r.cells.map(num), [num(r.total)])); });
     const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
     a.download = `depenses_${d.niveau}_${d.source}_${d.from}_${d.to}_${D.tax}${D.view === 'total' ? '_total' : ''}.csv`;

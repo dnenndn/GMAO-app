@@ -1,5 +1,6 @@
 const express = require('express');
 const { sql, getPool } = require('../db');
+const { getFeuillardPool } = require('../feuillardDb');
 const { requireAuth } = require('../middleware/auth');
 const { can } = require('../features');
 const { iso, period, likeEscape, intParam, parseDate, todayUtc } = require('../lib');
@@ -348,6 +349,25 @@ function monthsBetween(from, to) {
   while (y < to.getUTCFullYear() || (y === to.getUTCFullYear() && m <= to.getUTCMonth())) { out.push(`${y}-${String(m + 1).padStart(2, '0')}`); m += 1; if (m > 11) { m = 0; y += 1; } }
   return out;
 }
+// Strapping (feuillard): the strapping database holds no price, so only quantities are given (per month).
+const FEU = [['entree', 'Entrées (réceptions)', 'entre_magasin', 'date_entre'], ['sortie', 'Sorties (production)', 'sortie_feuillard', 'date_sortie'],
+  ['retour', 'Retours en magasin', 'retour_feuillard', 'date_retour'], ['retour_f', 'Retours fournisseur', 'sortie_fournisseur', 'date_sortie']];
+const feuillardSql = () => FEU.map(([k, , t, c]) => `select '${k}' as k, convert(char(7), m.${c}, 126) as mois, isnull(a.designation, '(Article inconnu)') as article, sum(m.qt) as qte
+  from ${t} m left join article_feuillard a on a.id = m.id_article where m.${c} >= @d1 and m.${c} < dateadd(day, 1, @d2) group by convert(char(7), m.${c}, 126), a.designation`).join(' union all ');
+async function feuillardQty(r, months, niveau) {
+  const idx = new Map(months.map((m, i) => [m, i]));
+  const pool = await getFeuillardPool();
+  const rec = (await rq2(pool, r).query(feuillardSql())).recordset;
+  const rows = new Map();
+  const add = (key, label, mois, q) => { const i = idx.get(String(mois || '').trim()); if (i == null) return; if (!rows.has(key)) rows.set(key, { key, label, qte: months.map(() => 0) }); rows.get(key).qte[i] += Number(q || 0); };
+  if (niveau === 'general') { for (const [k, label] of FEU) rows.set(k, { key: k, label, qte: months.map(() => 0) }); for (const x of rec) add(x.k, null, x.mois, x.qte); }
+  else {
+    const names = [...new Set(rec.map((x) => String(x.article).trim()))].sort((a, b) => a.localeCompare(b));
+    for (const n of names) for (const [k, label] of FEU.slice(0, 2)) rows.set(`${n}|${k}`, { key: `${n}|${k}`, label: `${n} · ${label.split(' ')[0]}`, qte: months.map(() => 0) });
+    for (const x of rec) if (x.k === 'entree' || x.k === 'sortie') add(`${String(x.article).trim()}|${x.k}`, null, x.mois, x.qte);
+  }
+  return [...rows.values()].map((x) => ({ ...x, qte: x.qte.map(r3), total: r3(x.qte.reduce((a, b) => a + b, 0)) }));
+}
 async function depenses(req, res) {
   const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
   if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
@@ -379,7 +399,9 @@ async function depenses(req, res) {
     if (niveau === 'famille') out.sort((a, b) => b.total_ttc - a.total_ttc || a.label.localeCompare(b.label));
     const total = (key, kind) => { const t = line(key, key === 'achat' ? 'TOTAL ACHATS' : 'TOTAL CONSOMMATION', 'total'); out.filter((x) => x.kind === kind).forEach((x) => months.forEach((_, i) => { t.ht[i] += x.ht[i]; t.ttc[i] += x.ttc[i]; })); return done(t); };
     const totaux = niveau === 'general' ? [total('achat', 'achat'), total('conso', 'conso')] : [total('achat', 'achat')];
-    res.json({ from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux });
+    let feuillard = null, feuillard_error = null;
+    try { feuillard = await feuillardQty(r, months, niveau); } catch (e) { console.error('achats depenses feuillard error:', e.message); feuillard_error = 'Base feuillard inaccessible.'; }
+    res.json({ from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux, feuillard, feuillard_error });
   } catch (err) {
     console.error('achats depenses error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
