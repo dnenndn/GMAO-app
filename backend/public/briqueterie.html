@@ -25,6 +25,9 @@
   .tip b { display:block; margin-bottom:2px }
   .tw { overflow-x:auto } table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums }
   th,td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap } th { font-size:12px; color:var(--mute); font-weight:600 } th:nth-child(-n+2),td:nth-child(-n+2) { text-align:left }
+  .gt th { text-align:center } .gt th.l, .gt td.l { text-align:left } .gt th.grp { border-left:1px solid var(--line) } .gt td.sep { border-left:1px solid var(--line) }
+  .gt td.ko { color:var(--bad); font-weight:600 } .gt tr.ok td.st { color:var(--good) } .gt tr.ko td.st { color:var(--bad); font-weight:600 } .gt tr.abs td { color:var(--warn) }
+  .gsum { display:flex; flex-wrap:wrap; gap:6px 18px; margin:0 0 8px; font-size:13px } .gsum b { font-variant-numeric:tabular-nums }
   tr.miss td { color:var(--warn) } tr.tot td { font-weight:600; background:var(--bg) }
   ul.warn { margin:6px 0 0; padding-left:18px; color:var(--mute) } ul.warn li { margin:2px 0 } ul.warn b { color:var(--ink); font-weight:600 }
   [hidden] { display:none !important }
@@ -77,6 +80,14 @@
     </table></div>
   </section>
 
+  <section class="panel" id="p-gmao" hidden>
+    <h2>Comparaison avec la base GMAO — <span id="g-title"></span></h2>
+    <p class="note">Les mêmes jours lus dans les rapports de production du logiciel GMAO (postes Jour, Soir et Nuit additionnés). Un écart d'un demi-wagon ou plus est signalé.</p>
+    <div class="err" id="g-err" hidden></div>
+    <div class="gsum" id="g-sum"></div>
+    <div class="tw"><table class="gt"><thead id="g-head"></thead><tbody id="g-body"></tbody></table></div>
+  </section>
+
   <section class="panel" id="p-warn" hidden>
     <h2>Contrôle de saisie — <span id="w-title"></span></h2>
     <p class="note">Ce que la lecture du fichier a dû corriger ou n'a pas trouvé. Les chiffres ci-dessus tiennent compte des corrections.</p>
@@ -96,7 +107,7 @@
   const mShort = (m) => MOIS[+m.slice(5, 7) - 1]; const mLong = (m) => MOIS_L[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
   const dLong = (d) => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
   const dShort = (d) => d.slice(8) + '/' + d.slice(5, 7);
-  const S = { data: null, month: null };
+  const S = { data: null, month: null, gmao: new Map(), gPending: new Set() };
   const REFRESH_MS = 2 * 60 * 1000;
 
   async function load() {
@@ -105,7 +116,7 @@
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || (r.status === 403 ? "Accès refusé : page réservée au réseau de l'entreprise." : 'Erreur.'));
       const changed = !S.data || S.data.modified !== d.modified;
-      S.data = d; $('err').hidden = true;
+      S.data = d; $('err').hidden = true; S.gmao.clear();
       const months = [...new Set(d.days.map((x) => x.month))];
       if (!S.month || !months.includes(S.month) || (changed && S.month === S.lastMonth)) S.month = months[months.length - 1];
       S.lastMonth = months[months.length - 1];
@@ -161,6 +172,7 @@
     drawMonths(months.map((x) => ({ m: x, ...monthStats(x) })));
     drawCasse();
     drawTable(cur.rows, m);
+    drawGmao();
     const w = d.warnings.filter((x) => x.date.slice(0, 7) === m);
     $('p-warn').hidden = !w.length; $('w-title').textContent = mLong(m);
     $('warn').innerHTML = w.map((x) => `<li><b>${esc(dShort(x.date))}</b> ${esc(x.text)}</li>`).join('');
@@ -283,6 +295,56 @@
   }
 
   $('month').onchange = () => { S.month = $('month').value; draw(); };
+  // ---- comparison with the desktop production reports
+  const kilnNo = (name) => { const m = String(name).match(/(\d+)\s*$/) || String(name).match(/(\d+)/); return m ? Number(m[1]) : null; };
+  const nb = (v) => (v == null ? '—' : Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 }));
+  async function gLoad(m) {
+    if (S.gPending.has(m)) return; S.gPending.add(m);
+    const last = new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate();
+    try {
+      const r = await fetch(`/api/pc/briqueterie/gmao?from=${m}-01&to=${m}-${String(last).padStart(2, '0')}`);
+      const d = await r.json().catch(() => ({}));
+      S.gmao.set(m, r.ok ? d : { error: d.error || 'Base GMAO inaccessible.' });
+    } catch (x) { S.gmao.set(m, { error: 'Base GMAO inaccessible.' }); }
+    S.gPending.delete(m);
+    if (S.month === m) drawGmao();
+  }
+  function drawGmao() {
+    const m = S.month; $('p-gmao').hidden = false; $('g-title').textContent = mLong(m);
+    const g = S.gmao.get(m);
+    if (!g) { $('g-sum').textContent = 'Chargement…'; $('g-head').innerHTML = ''; $('g-body').innerHTML = ''; $('g-err').hidden = true; gLoad(m); return; }
+    $('g-err').hidden = !g.error; $('g-err').textContent = g.error || '';
+    if (g.error) { $('g-sum').textContent = ''; $('g-head').innerHTML = ''; $('g-body').innerHTML = ''; return; }
+    const kilns = g.kilns.length ? g.kilns : ['Four 1', 'Four 2'];
+    const excelKiln = (row, k) => { const n = kilnNo(k); return !row ? null : n === 1 ? row.four1_wg : n === 2 ? row.four2_wg : null; };
+    const ex = new Map(S.data.days.filter((x) => x.month === m).map((x) => [x.date, x]));
+    const gm = new Map(g.days.map((x) => [x.date, x]));
+    const dates = [...new Set([...ex.keys(), ...[...gm.values()].filter((x) => x.sortie_wg || x.fab_wg || x.entree_wg).map((x) => x.date)])].sort().reverse();
+    const off = (a, b) => a != null && b != null && Math.abs(a - b) >= 0.5;
+    const count = { ok: 0, ko: 0, noG: 0, noX: 0 };
+    const rows = dates.map((date) => {
+      const e = ex.get(date), q = gm.get(date);
+      const hasG = q && (q.sortie_wg || q.fab_wg);
+      const cells = [];
+      let bad = false;
+      const pair = (a, b) => { const k = hasG && e && off(a, b); bad = bad || k; return `<td class="sep">${e ? nb(a) : '—'}</td><td class="${k ? 'ko' : ''}">${hasG ? nb(b) : '—'}</td>`; };
+      cells.push(pair(e && e.prod_wg, q && q.fab_wg));
+      for (const k of kilns) cells.push(pair(excelKiln(e, k), q ? q.sortie_fours[k] || 0 : null));
+      cells.push(pair(e && e.sortie_wg, q && q.sortie_wg));
+      let st, cls;
+      if (!e) { st = "absent de l'Excel"; cls = 'abs'; count.noX++; }
+      else if (!hasG) { st = 'pas de rapport GMAO'; cls = 'abs'; count.noG++; }
+      else if (bad) { st = 'écart'; cls = 'ko'; count.ko++; }
+      else { st = 'identique'; cls = 'ok'; count.ok++; }
+      const postes = q && q.postes ? q.postes_liste.join(', ') : '—';
+      return `<tr class="${cls}"><td class="l">${esc(dShort(date))}</td><td class="l">${esc(postes)}</td>${cells.join('')}<td class="sep">${q && q.entree_wg ? nb(q.entree_wg) : '—'}</td><td>${q && (q.emb_quantite || q.emb_palettes) ? nb(q.emb_quantite) + ' / ' + nb(q.emb_palettes) : '—'}</td><td class="l st">${esc(st)}</td></tr>`;
+    });
+    $('g-head').innerHTML = `<tr><th class="l" rowspan="2">Date</th><th class="l" rowspan="2">Postes GMAO</th><th class="grp" colspan="2">Production wg</th>${kilns.map((k) => `<th class="grp" colspan="2">Sortie ${esc(k)} wg</th>`).join('')}<th class="grp" colspan="2">Sortie totale wg</th><th class="grp" rowspan="2">Entrée fours wg<br>(GMAO)</th><th rowspan="2">Emballage<br>qté / palettes</th><th class="l" rowspan="2">Résultat</th></tr>`
+      + `<tr>${['', ...kilns, ''].map(() => '<th class="grp">Excel</th><th>GMAO</th>').join('')}</tr>`;
+    $('g-body').innerHTML = rows.join('') || `<tr><td class="l" colspan="${6 + 2 * kilns.length + 3}">Aucun jour pour ce mois.</td></tr>`;
+    $('g-sum').innerHTML = `<span><b>${count.ok}</b> jours identiques</span><span class="${count.ko ? 'down' : ''}"><b>${count.ko}</b> avec écart</span><span><b>${count.noG}</b> sans rapport GMAO</span>${count.noX ? `<span><b>${count.noX}</b> dans GMAO mais pas dans l'Excel</span>` : ''}`;
+  }
+
   $('reload').onclick = load;
   let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.data && draw(), 150); });
   setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
