@@ -18,10 +18,13 @@
   th { position:sticky; top:0; background:var(--panel); cursor:pointer; user-select:none; font-size:12px; color:var(--mute) } th.on { color:var(--ink) }
   td:nth-child(2) { white-space:normal; min-width:240px } tr.tot td { font-weight:600; background:var(--bg) }
   .neg { color:var(--bad); font-weight:600 } .pos { color:var(--good) } .note,.msg { color:var(--mute); font-size:12px; margin:8px 2px } .err { color:var(--bad); margin:8px 2px }
+  #dep-login { max-width:360px; margin:50px auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; display:flex; flex-direction:column; gap:10px }
+  #dep-table th,#dep-table td { text-align:right } #dep-table th:first-child,#dep-table td:first-child { text-align:left; position:sticky; left:0; background:var(--panel); min-width:210px; white-space:normal }
+  #dep-table tr.sec td { font-weight:700; background:var(--bg); text-align:left } #dep-table tr.tot td { font-weight:700; background:var(--bg) } #dep-table td.tot { font-weight:600 }
   [hidden] { display:none !important } .spacer { flex:1 }
-  @media print { header button, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
+  @media print { header nav, #dep-login, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
-<header><h1>Magasin · Entrées / sorties</h1></header>
+<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav></header>
 <main id="app">
   <div class="bar">
     <label>Du<input type="date" id="from"></label><label>Au<input type="date" id="to"></label>
@@ -33,6 +36,32 @@
   <div id="err" class="err"></div><div id="msg" class="msg"></div>
   <table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
   <div id="note" class="note"></div>
+</main>
+<main id="dep" hidden>
+  <form id="dep-login" hidden>
+    <strong>Dépenses : connexion</strong>
+    <span class="msg">Les montants d'achats sont réservés aux utilisateurs ayant le droit « Achats ».</span>
+    <label>Identifiant<input id="dep-lg" autocomplete="username" required></label>
+    <label>Mot de passe<input id="dep-pw" type="password" autocomplete="current-password"></label>
+    <div id="dep-lerr" class="err"></div><button class="primary">Se connecter</button>
+  </form>
+  <div id="dep-app" hidden>
+    <div class="bar">
+      <label>Du<input type="date" id="dep-from"></label><label>Au<input type="date" id="dep-to"></label>
+      <label>Année<select id="dep-year"></select></label>
+      <div id="dep-quick" class="seg"><button type="button" data-q="month">Ce mois</button><button type="button" data-q="year">Cette année</button><button type="button" data-q="lastyear">Année précédente</button></div>
+      <label>Base<select id="dep-src"><option value="livraisons">Livraisons (BL)</option><option value="commandes">Commandes</option><option value="factures">Factures</option></select></label>
+    </div>
+    <div class="bar">
+      <label>Niveau<span id="dep-niv" class="seg"><button type="button" data-k="general" class="on">Général</button><button type="button" data-k="famille">Par famille</button></span></label>
+      <label>Montants<span id="dep-tax" class="seg"><button type="button" data-k="ttc" class="on">TTC (avec TVA)</button><button type="button" data-k="ht">HT (sans TVA)</button><button type="button" data-k="both">HT + TTC</button></span></label>
+      <label>Affichage<span id="dep-view" class="seg"><button type="button" data-k="mois" class="on">Mois par mois</button><button type="button" data-k="total">Total de la période</button></span></label>
+      <span class="spacer"></span><button type="button" id="dep-reload">Actualiser</button><button type="button" id="dep-csv">Exporter (Excel/CSV)</button><button type="button" id="dep-print">Imprimer</button>
+    </div>
+    <div id="dep-err" class="err"></div><div id="dep-msg" class="msg"></div>
+    <div style="overflow-x:auto"><table id="dep-table"><thead></thead><tbody></tbody></table></div>
+    <div id="dep-basis-note" class="note"></div>
+  </div>
 </main>
 <script>
 (function () {
@@ -85,4 +114,115 @@
   };
   load();
 })();
-</script></body></html>
+</script><script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const money = (v) => Number(v).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  const tok = () => { try { return sessionStorage.getItem('gmao_pc_token') || ''; } catch (e) { return ''; } };
+  const D = { tax: 'ttc', niv: 'general', view: 'mois', data: null };
+  const y0 = new Date().getFullYear();
+  const pad = (n) => String(n).padStart(2, '0'); const ymd = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
+  const monthLabel = (k) => { const [y, m] = k.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('fr-FR', { month: 'short', year: 'numeric' }); };
+
+  // tabs
+  document.querySelectorAll('#tabs [data-t]').forEach((b) => { b.onclick = () => {
+    document.querySelectorAll('#tabs [data-t]').forEach((x) => x.classList.toggle('on', x === b));
+    $('app').hidden = b.dataset.t !== 'stock'; $('dep').hidden = b.dataset.t !== 'dep';
+    if (b.dataset.t === 'dep') depOpen();
+  }; });
+
+  // period + choices
+  $('dep-year').innerHTML = '<option value="">—</option>' + Array.from({ length: 6 }, (_, i) => y0 - i).map((y) => `<option value="${y}">${y}</option>`).join('');
+  const today = new Date();
+  const setRange = (from, to) => { $('dep-from').value = from; $('dep-to').value = to; };
+  setRange(ymd(y0, 1, 1), ymd(y0, today.getMonth() + 1, today.getDate()));
+  $('dep-year').onchange = () => { const y = $('dep-year').value; if (y) { setRange(ymd(y, 1, 1), ymd(y, 12, 31)); depLoad(); } };
+  $('dep-quick').querySelectorAll('[data-q]').forEach((b) => { b.onclick = () => {
+    const q = b.dataset.q, m = today.getMonth() + 1; $('dep-year').value = '';
+    if (q === 'month') setRange(ymd(y0, m, 1), ymd(y0, m, new Date(y0, m, 0).getDate())); else if (q === 'year') setRange(ymd(y0, 1, 1), ymd(y0, 12, 31)); else setRange(ymd(y0 - 1, 1, 1), ymd(y0 - 1, 12, 31));
+    depLoad();
+  }; });
+  $('dep-from').onchange = $('dep-to').onchange = () => { $('dep-year').value = ''; depLoad(); };
+  $('dep-src').onchange = depLoad; $('dep-reload').onclick = depLoad;
+  const seg = (id, key) => { $(id).querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => { D[key] = b.dataset.k; $(id).querySelectorAll('[data-k]').forEach((x) => x.classList.toggle('on', x === b));
+    if (key === 'niv') depLoad(); else draw(); }; }); };
+  seg('dep-niv', 'niv'); seg('dep-tax', 'tax'); seg('dep-view', 'view');
+
+  // login (only this tab needs it: it shows money)
+  function showLogin(msg) { $('dep-login').hidden = false; $('dep-app').hidden = true; $('dep-lerr').textContent = msg || ''; }
+  function depOpen() { if (tok()) { $('dep-login').hidden = true; $('dep-app').hidden = false; if (!D.data) depLoad(); } else showLogin(); }
+  $('dep-login').onsubmit = async (e) => {
+    e.preventDefault(); $('dep-lerr').textContent = '';
+    try {
+      const r = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: $('dep-lg').value.trim(), password: $('dep-pw').value }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Connexion impossible.');
+      if (d.first_login || !d.token) throw new Error("Ce compte n'a pas encore de mot de passe : choisissez-le d'abord sur le téléphone.");
+      try { sessionStorage.setItem('gmao_pc_token', d.token); } catch (x) { /* ignore */ }
+      $('dep-pw').value = ''; depOpen();
+    } catch (x) { $('dep-lerr').textContent = x.message; }
+  };
+
+  async function depLoad() {
+    $('dep-err').textContent = ''; $('dep-msg').textContent = 'Chargement…';
+    const q = new URLSearchParams({ from: $('dep-from').value, to: $('dep-to').value, source: $('dep-src').value, niveau: D.niv });
+    try {
+      const r = await fetch('/api/achats/depenses?' + q, { headers: { Authorization: 'Bearer ' + tok() } });
+      if (r.status === 401) { try { sessionStorage.removeItem('gmao_pc_token'); } catch (e) { /* ignore */ } D.data = null; showLogin('Session expirée : reconnectez-vous.'); return; }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Erreur.');
+      D.data = d; draw();
+      $('dep-msg').textContent = `Du ${d.from} au ${d.to} · ${d.months.length} mois`;
+    } catch (x) { $('dep-err').textContent = x.message; $('dep-msg').textContent = ''; }
+  }
+
+  const bases = () => (D.tax === 'both' ? ['ttc', 'ht'] : [D.tax]);
+  const BN = { ttc: 'TTC', ht: 'HT' };
+  // table model shared by the screen and the CSV: [{ kind: 'base'|'sec'|'row'|'tot', label, cells: [] , total }]
+  function model() {
+    const d = D.data; const out = []; if (!d) return out;
+    const cells = (ln, b) => (D.view === 'mois' ? ln[b] : []);
+    for (const b of bases()) {
+      if (D.tax === 'both') out.push({ kind: 'base', label: BN[b] === 'TTC' ? 'Montants TTC (avec TVA)' : 'Montants HT (sans TVA)' });
+      if (d.niveau === 'general') {
+        const sec = (title, kind, tot) => { out.push({ kind: 'sec', label: title }); d.rows.filter((r) => r.kind === kind).forEach((r) => out.push({ kind: 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] })); const t = d.totaux.find((x) => x.key === tot); out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] }); };
+        sec('ACHATS', 'achat', 'achat'); sec('CONSOMMATION', 'conso', 'conso');
+      } else {
+        d.rows.forEach((r) => out.push({ kind: 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] }));
+        const t = d.totaux[0]; out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] });
+      }
+    }
+    return out;
+  }
+  function draw() {
+    const d = D.data; if (!d) return;
+    const cols = D.view === 'mois' ? d.months : [];
+    $('dep-table').querySelector('thead').innerHTML = '<tr><th>' + (d.niveau === 'general' ? 'Catégorie' : 'Famille') + '</th>' + cols.map((m) => `<th>${esc(monthLabel(m))}</th>`).join('') + '<th>Total</th></tr>';
+    const span = cols.length + 2;
+    $('dep-table').querySelector('tbody').innerHTML = model().map((r) => r.kind === 'base' || r.kind === 'sec'
+      ? `<tr class="sec"><td colspan="${span}">${esc(r.label)}</td></tr>`
+      : `<tr class="${r.kind === 'tot' ? 'tot' : ''}"><td>${esc(r.label)}</td>${r.cells.map((v) => `<td>${money(v)}</td>`).join('')}<td class="tot">${money(r.total)}</td></tr>`).join('')
+      || `<tr><td colspan="${span}" style="text-align:center;color:var(--mute)">Aucune dépense sur la période.</td></tr>`;
+    $('dep-basis-note').textContent = (D.tax === 'both' ? 'Deux blocs : TTC puis HT. ' : `Tous les montants sont en ${D.tax === 'ht' ? 'HT (sans TVA)' : 'TTC (avec TVA)'}. `)
+      + "Achats = quantité × prix HT − remise ; TTC avec la TVA de chaque article (TVA de la facture pour la base Factures). Consommation = sorties magasin (BSM) au prix HT de l'article ; gasoil : sorties carburant des engins (montant TTC saisi au bureau, HT déduit avec la TVA du carburant). La période est coupée par mois civil : un mois commencé ou fini en cours de période est compté pour les jours choisis.";
+  }
+
+  $('dep-print').onclick = () => window.print();
+  $('dep-csv').onclick = () => {
+    const d = D.data; if (!d) return;
+    const cell = (v) => { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const num = (v) => String(Math.round(Number(v) * 1000) / 1000).replace('.', ',');
+    const cols = D.view === 'mois' ? d.months : [];
+    const lines = [['Ligne'].concat(cols, ['Total'])];
+    let sec = '';
+    model().forEach((r) => { if (r.kind === 'base') { lines.push([r.label]); sec = ''; } else if (r.kind === 'sec') sec = r.label === 'ACHATS' ? 'ACHAT' : 'CONSOMMATION';
+      else lines.push([(r.kind === 'row' && sec ? sec + ' · ' : '') + r.label].concat(r.cells.map(num), [num(r.total)])); });
+    const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = `depenses_${d.niveau}_${d.source}_${d.from}_${d.to}_${D.tax}${D.view === 'total' ? '_total' : ''}.csv`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+})();
+</script>
+</body></html>

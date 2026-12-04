@@ -2,7 +2,7 @@ const express = require('express');
 const { sql, getPool } = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { can } = require('../features');
-const { iso, period, likeEscape, intParam } = require('../lib');
+const { iso, period, likeEscape, intParam, parseDate, todayUtc } = require('../lib');
 
 // Purchasing follow-up - READ ONLY (orders, delivery notes, invoices).
 // Same tables and status codes as the desktop:
@@ -160,40 +160,50 @@ function monthRange(m) {
 }
 
 // One row per (famille, fuel?) for the chosen purchasing stage.
-function achatSql(source) {
+function achatSql(source, byMonth = false) {
+  const M = (col) => (byMonth ? `, convert(char(7), ${col}, 126) as mois` : '');
+  const MS = byMonth ? ', x.mois' : '';
   const net = '(x.qt * x.prix_ht * (1 - isnull(x.remise, 0) / 100.0))';
   if (source === 'commandes') return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel,
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(a.tva, 0) / 100.0)) as ttc
-    from (select c.id as id_cmd, ca.qt_commande as qt, ca.prix_ht, ca.remise, da.id_article
+    from (select c.id as id_cmd, ca.qt_commande as qt, ca.prix_ht, ca.remise, da.id_article${M('c.date_signature')}
           from commande c inner join commande_article ca on ca.id_commande = c.id inner join da_article da on ca.id_da_article = da.id
           where c.statut <> 5 and c.date_signature between @d1 and @d2) x
     inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}`;
+    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
   if (source === 'livraisons') return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel,
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(a.tva, 0) / 100.0)) as ttc
-    from (select la.qt, la.prix_ht, la.remise, la.id_article
+    from (select la.qt, la.prix_ht, la.remise, la.id_article${M('bl.date_reel')}
           from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id
           where bl.date_reel between @d1 and @d2) x
     inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}`;
+    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
   return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel,
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(x.tva, 0) / 100.0)) as ttc
-    from (select la.qt, la.prix_ht, la.remise, la.id_article, fa.tva
+    from (select la.qt, la.prix_ht, la.remise, la.id_article, fa.tva${M('fa.date_reel')}
           from facture fa inner join facture_livraison fl on fl.id_facture = fa.id inner join livraison_article la on la.id_livraison = fl.id_livraison
           where fa.date_reel between @d1 and @d2) x
     inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}`;
+    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
 }
 
-const consoSql = `
-  select f.id as id_famille, f.designation as famille, sum(ba.quantite * ba.prix_ht) as montant
+// Consumption = BSM lines. The BSM price is the article's HT price; TTC uses the article VAT (a.tva, in %).
+const consoSql = (byMonth = false) => `
+  select f.id as id_famille, f.designation as famille${byMonth ? ', convert(char(7), b.date_bsm, 126) as mois' : ''},
+         sum(ba.quantite * ba.prix_ht) as ht, sum(ba.quantite * ba.prix_ht * (1 + isnull(a.tva, 0) / 100.0)) as ttc
   from bsm b inner join bsm_article ba on ba.id_bsm = b.id
   inner join article a on a.id = ba.id_article ${FAM_OF}
   where b.date_bsm between @d1 and @d2 and ba.quantite <> 0 and fu.id_carburant is null
-  group by f.id, f.designation`;
+  group by f.id, f.designation${byMonth ? ', convert(char(7), b.date_bsm, 126)' : ''}`;
+// Fuel taken by the engines: the desktop stores only the TTC amount (quantite x prix_u); HT = TTC / (1 + VAT of the fuel article).
+const FUEL_SORTIE_FROM = `engin_sortie_carburant s left join engin_parc_liaison_carburant l on l.id = s.id_carbu left join article a on a.id = l.id_carburant`;
+const FUEL_HT = '(s.prix_ttc / (1 + isnull(a.tva, 0) / 100.0))';
+const fuelSql = (byMonth = false) => `
+  select ${byMonth ? "convert(char(7), s.date, 126) as mois, " : ''}sum(s.quantite) as qte, sum(s.prix_ttc) as ttc, sum(${FUEL_HT}) as ht
+  from ${FUEL_SORTIE_FROM} where s.date between @d1 and @d2 and s.deleted = 0${byMonth ? " group by convert(char(7), s.date, 126)" : ''}`;
 
 const rq2 = (pool, r) => pool.request().input('d1', sql.Date, r.from).input('d2', sql.Date, r.to);
 const famName = (x) => (x.famille || '(Sans famille)').trim();
@@ -222,12 +232,12 @@ router.get('/synthese/general', async (req, res) => {
     const [ach, cmd, bl, da] = await Promise.all([
       rq2(pool, q.r).query(achatSql(q.source)),
       rq2(pool, q.r).query(`
-        select x.statut, count(distinct x.id) as nb, sum(x.ht * (1 + isnull(x.tva, 0) / 100.0)) as ttc from (
+        select x.statut, count(distinct x.id) as nb, sum(x.ht) as ht, sum(x.ht * (1 + isnull(x.tva, 0) / 100.0)) as ttc from (
           select c.id, c.statut, a.tva, ca.qt_commande * ca.prix_ht * (1 - isnull(ca.remise, 0) / 100.0) as ht
           from commande c inner join commande_article ca on ca.id_commande = c.id inner join da_article da on ca.id_da_article = da.id
           inner join article a on a.id = da.id_article where c.date_signature between @d1 and @d2) x group by x.statut`),
       rq2(pool, q.r).query(`
-        select count(distinct x.id) as nb, sum(x.ht * (1 + isnull(x.tva, 0) / 100.0)) as ttc from (
+        select count(distinct x.id) as nb, sum(x.ht) as ht, sum(x.ht * (1 + isnull(x.tva, 0) / 100.0)) as ttc from (
           select bl.id, a.tva, la.qt * la.prix_ht * (1 - isnull(la.remise, 0) / 100.0) as ht
           from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id inner join article a on a.id = la.id_article
           where bl.statut = 0 and bl.date_reel between @d1 and @d2) x`),
@@ -246,8 +256,8 @@ router.get('/synthese/general', async (req, res) => {
       month: req.query.month, label: q.r.label, source: q.source, familles,
       total_ttc: r3(familles.reduce((s, f) => s + f.total_ttc, 0)), total_ht: r3(familles.reduce((s, f) => s + f.total_ht, 0)),
       statuts: {
-        commandes: cmd.recordset.map((x) => ({ statut: x.statut, label: CMD[x.statut] || String(x.statut), nb: x.nb, ttc: r3(x.ttc) })),
-        bl_non_factures: { nb: (bl.recordset[0] || {}).nb || 0, ttc: r3((bl.recordset[0] || {}).ttc) },
+        commandes: cmd.recordset.map((x) => ({ statut: x.statut, label: CMD[x.statut] || String(x.statut), nb: x.nb, ttc: r3(x.ttc), ht: r3(x.ht) })),
+        bl_non_factures: { nb: (bl.recordset[0] || {}).nb || 0, ttc: r3((bl.recordset[0] || {}).ttc), ht: r3((bl.recordset[0] || {}).ht) },
         da: da.recordset.map((x) => ({ statut: x.statut, label: DA[x.statut] || String(x.statut), nb: x.nb }))
       }
     });
@@ -257,38 +267,42 @@ router.get('/synthese/general', async (req, res) => {
   }
 });
 
-// Picture 2: purchases vs consumption per category.
+// Picture 2: purchases vs consumption per category. Every amount comes as ht and ttc; "montant" is the TTC
+// (kept so that phones that were not updated yet still show a coherent figure: purchases and consumption both TTC).
 async function loadCategories(pool, q) {
   const [ach, conso, fuel] = await Promise.all([
     rq2(pool, q.r).query(achatSql(q.source)),
-    rq2(pool, q.r).query(consoSql),
-    rq2(pool, q.r).query('select sum(quantite) as qte, sum(prix_ttc) as ttc from engin_sortie_carburant where date between @d1 and @d2 and deleted = 0')
+    rq2(pool, q.r).query(consoSql()),
+    rq2(pool, q.r).query(fuelSql())
   ]);
-  const cats = new Map(CATS.map(([k, l]) => [k, { code: k, label: l, achat: { qte: 0, montant: 0 }, consommation: { qte: 0, montant: 0 } }]));
+  const z = () => ({ qte: 0, ht: 0, ttc: 0 });
+  const cats = new Map(CATS.map(([k, l]) => [k, { code: k, label: l, achat: z(), consommation: z() }]));
   for (const x of ach.recordset) {
     const c = cats.get(categoryOf(x)); if (!c) continue;
-    c.achat.montant += Number(x.ttc || 0);
+    c.achat.ht += Number(x.ht || 0); c.achat.ttc += Number(x.ttc || 0);
     if (c.code === 'gasoil') c.achat.qte += Number(x.qte || 0);
   }
   for (const x of conso.recordset) {
     const k = categoryOf({ ...x, fuel: 0 }); const c = cats.get(k); if (!c) continue;
-    c.consommation.montant += Number(x.montant || 0);
+    c.consommation.ht += Number(x.ht || 0); c.consommation.ttc += Number(x.ttc || 0);
   }
   const f = fuel.recordset[0] || {};
-  cats.get('gasoil').consommation.qte = Number(f.qte || 0);
-  cats.get('gasoil').consommation.montant = Number(f.ttc || 0);
+  const g = cats.get('gasoil').consommation;
+  g.qte = Number(f.qte || 0); g.ht = Number(f.ht || 0); g.ttc = Number(f.ttc || 0);
   return { cats, ach: ach.recordset, conso: conso.recordset };
 }
+const amount = (a) => ({ qte: r3(a.qte), montant: r3(a.ttc), ht: r3(a.ht), ttc: r3(a.ttc) });
 
 router.get('/synthese/categories', async (req, res) => {
   const q = parseSynth(req, res); if (!q) return;
   try {
     const pool = await getPool();
     const { cats } = await loadCategories(pool, q);
-    const categories = [...cats.values()].map((c) => ({ code: c.code, label: c.label,
-      achat: { qte: r3(c.achat.qte), montant: r3(c.achat.montant) }, consommation: { qte: r3(c.consommation.qte), montant: r3(c.consommation.montant) } }));
+    const categories = [...cats.values()].map((c) => ({ code: c.code, label: c.label, achat: amount(c.achat), consommation: amount(c.consommation) }));
+    const sum = (f) => r3(categories.reduce((s, c) => s + f(c), 0));
     res.json({ month: req.query.month, label: q.r.label, source: q.source, categories,
-      total_achats: r3(categories.reduce((s, c) => s + c.achat.montant, 0)), total_consommation: r3(categories.reduce((s, c) => s + c.consommation.montant, 0)) });
+      total_achats: sum((c) => c.achat.ttc), total_achats_ht: sum((c) => c.achat.ht),
+      total_consommation: sum((c) => c.consommation.ttc), total_consommation_ht: sum((c) => c.consommation.ht) });
   } catch (err) {
     console.error('achats synthese categories error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
@@ -304,22 +318,74 @@ router.get('/synthese/categories/:code', async (req, res) => {
     const pool = await getPool();
     if (code === 'gasoil') {
       const r = await rq2(pool, q.r).query(`
-        select e.designation as engin, e.matricule, sum(s.quantite) as qte, sum(s.prix_ttc) as ttc
+        select e.designation as engin, e.matricule, sum(s.quantite) as qte, sum(s.prix_ttc) as ttc, sum(${FUEL_HT}) as ht
         from engin_sortie_carburant s inner join engins e on e.id = s.id_engin
+        left join engin_parc_liaison_carburant l on l.id = s.id_carbu left join article a on a.id = l.id_carburant
         where s.date between @d1 and @d2 and s.deleted = 0 group by e.id, e.designation, e.matricule order by sum(s.quantite) desc`);
-      return res.json({ code, label: 'GASOIL', lignes: r.recordset.map((x) => ({ nom: `${(x.engin || '').trim()} ${(x.matricule || '').trim()}`.trim(), qte: r3(x.qte), consommation: r3(x.ttc) })) });
+      return res.json({ code, label: 'GASOIL', lignes: r.recordset.map((x) => ({ nom: `${(x.engin || '').trim()} ${(x.matricule || '').trim()}`.trim(), qte: r3(x.qte), consommation: r3(x.ttc), consommation_ht: r3(x.ht) })) });
     }
     const { ach, conso } = await loadCategories(pool, q);
     const rows = new Map();
-    const row = (k) => { if (!rows.has(k)) rows.set(k, { nom: k, achat: 0, consommation: 0 }); return rows.get(k); };
-    ach.filter((x) => categoryOf(x) === code).forEach((x) => { row(famName(x)).achat += Number(x.ttc || 0); });
-    conso.filter((x) => categoryOf({ ...x, fuel: 0 }) === code).forEach((x) => { row(famName(x)).consommation += Number(x.montant || 0); });
+    const row = (k) => { if (!rows.has(k)) rows.set(k, { nom: k, achat: 0, achat_ht: 0, consommation: 0, consommation_ht: 0 }); return rows.get(k); };
+    ach.filter((x) => categoryOf(x) === code).forEach((x) => { const r = row(famName(x)); r.achat += Number(x.ttc || 0); r.achat_ht += Number(x.ht || 0); });
+    conso.filter((x) => categoryOf({ ...x, fuel: 0 }) === code).forEach((x) => { const r = row(famName(x)); r.consommation += Number(x.ttc || 0); r.consommation_ht += Number(x.ht || 0); });
     res.json({ code, label: CATS.find(([k]) => k === code)[1],
-      lignes: [...rows.values()].map((x) => ({ nom: x.nom, achat: r3(x.achat), consommation: r3(x.consommation) })).sort((a, b) => b.achat - a.achat) });
+      lignes: [...rows.values()].map((x) => ({ nom: x.nom, achat: r3(x.achat), achat_ht: r3(x.achat_ht), consommation: r3(x.consommation), consommation_ht: r3(x.consommation_ht) })).sort((a, b) => b.achat - a.achat) });
   } catch (err) {
     console.error('achats synthese detail error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
   }
 });
 
+
+// ---- Spendings month by month (PC page /comparaison, tab "Dépenses") ------------------------------
+// Same SQL as the phone synthesis (achatSql / consoSql / fuelSql with the month column), over any date range
+// (5 years at most). niveau=general: per category (gasoil, lubrifiant, pièces), purchases and consumption;
+// niveau=famille: purchases per famille. Every line carries ht[] and ttc[] (one value per month) and their totals.
+const MAX_SPAN_DAYS = 1830;
+function monthsBetween(from, to) {
+  const out = []; let y = from.getUTCFullYear(), m = from.getUTCMonth();
+  while (y < to.getUTCFullYear() || (y === to.getUTCFullYear() && m <= to.getUTCMonth())) { out.push(`${y}-${String(m + 1).padStart(2, '0')}`); m += 1; if (m > 11) { m = 0; y += 1; } }
+  return out;
+}
+router.get('/depenses', async (req, res) => {
+  const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
+  if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
+  if (!['general', 'famille'].includes(niveau)) return res.status(400).json({ error: 'Niveau invalide.' });
+  const today = todayUtc();
+  const from = req.query.from ? parseDate(req.query.from) : new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
+  const to = req.query.to ? parseDate(req.query.to) : today;
+  if (!from || !to) return res.status(400).json({ error: 'Dates invalides (format AAAA-MM-JJ).' });
+  if (from > to) return res.status(400).json({ error: 'La date de début est après la date de fin.' });
+  if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
+  try {
+    const pool = await getPool(); const r = { from, to };
+    const months = monthsBetween(from, to); const idx = new Map(months.map((m, i) => [m, i]));
+    const [ach, conso, fuel] = await Promise.all([rq2(pool, r).query(achatSql(source, true)), niveau === 'general' ? rq2(pool, r).query(consoSql(true)) : { recordset: [] },
+      niveau === 'general' ? rq2(pool, r).query(fuelSql(true)) : { recordset: [] }]);
+    const line = (key, label, kind) => ({ key, label, kind, ht: months.map(() => 0), ttc: months.map(() => 0) });
+    const put = (ln, mois, ht, ttc) => { const i = idx.get(String(mois || '').trim()); if (!ln || i == null) return; ln.ht[i] += Number(ht || 0); ln.ttc[i] += Number(ttc || 0); };
+    const rows = new Map();
+    if (niveau === 'general') {
+      for (const [k, label] of CATS) { rows.set(`${k}:achat`, line(`${k}:achat`, label, 'achat')); rows.set(`${k}:conso`, line(`${k}:conso`, label, 'conso')); }
+      for (const x of ach.recordset) { const c = categoryOf(x); if (c) put(rows.get(`${c}:achat`), x.mois, x.ht, x.ttc); }
+      for (const x of conso.recordset) { const c = categoryOf({ ...x, fuel: 0 }); if (c) put(rows.get(`${c}:conso`), x.mois, x.ht, x.ttc); }
+      for (const x of fuel.recordset) put(rows.get('gasoil:conso'), x.mois, x.ht, x.ttc);
+    } else {
+      for (const x of ach.recordset) { const label = x.fuel ? 'GASOIL' : famName(x); if (!rows.has(label)) rows.set(label, line(label, label, 'achat')); put(rows.get(label), x.mois, x.ht, x.ttc); }
+    }
+    const done = (ln) => ({ ...ln, ht: ln.ht.map(r3), ttc: ln.ttc.map(r3), total_ht: r3(ln.ht.reduce((a, b) => a + b, 0)), total_ttc: r3(ln.ttc.reduce((a, b) => a + b, 0)) });
+    let out = [...rows.values()].map(done);
+    if (niveau === 'famille') out.sort((a, b) => b.total_ttc - a.total_ttc || a.label.localeCompare(b.label));
+    const total = (key, kind) => { const t = line(key, key === 'achat' ? 'TOTAL ACHATS' : 'TOTAL CONSOMMATION', 'total'); out.filter((x) => x.kind === kind).forEach((x) => months.forEach((_, i) => { t.ht[i] += x.ht[i]; t.ttc[i] += x.ttc[i]; })); return done(t); };
+    const totaux = niveau === 'general' ? [total('achat', 'achat'), total('conso', 'conso')] : [total('achat', 'achat')];
+    res.json({ from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux });
+  } catch (err) {
+    console.error('achats depenses error:', err);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+
 module.exports = router;
+// Shared with the PC spendings page (routes/depenses.js): same SQL, so both screens always agree.
+module.exports.synth = { achatSql, consoSql, fuelSql, categoryOf, famName, CATS, SOURCES, r3 };

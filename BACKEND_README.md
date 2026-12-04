@@ -168,6 +168,12 @@ Run `sql/13_maint_log.sql` once to keep the log of who did what (`app_maint_log`
 
 **No login.** The page asks for no password. To keep the stock data safe it only answers on the **office network** (private addresses 192.168.x.x, 10.x.x.x, 172.16-31.x.x): a request that comes through the Cloudflare tunnel (`https://gmao.ibb.sarl/comparaison`) or from a public address gets "réservée au réseau de l'entreprise". To open it to the internet too (anybody who knows the address could then read these quantities), add `PC_OPEN_PUBLIC=1` to `backend/.env` and restart. The data behind it is quantities per article only, no prices. The phone app still needs its login (`stock.insight`).
 
+### "Dépenses" tab (spendings, with VAT)
+
+The second tab of `/comparaison` gives the magasin spendings month by month, **Général** (per category GASOIL / LUBRIFIANT / PIÈCES, achats and consommation) or **Par famille**, between two dates (quick buttons: this month, this year, last year; year list), on the base Livraisons (BL, default), Commandes or Factures. Amounts can be shown TTC, HT or both, month by month or as one total for the period, and exported to Excel (CSV, one file per choice). Because it shows money, this tab **asks for a login** (same accounts as the phone, right `achats.view`); the quantities tab stays open on the office network. Data: `GET /api/achats/depenses?from=&to=&source=&niveau=`.
+
+VAT rules (same as the desktop, `backend_achat.cs`): HT = quantity x unit price HT x (1 - discount/100); TTC = HT x (1 + TVA/100), with TVA from the article (Gestion de stock > Articles, "TVA (%)") for orders and delivery notes, and from the invoice for the Factures base. An article without TVA counts as 0 %. Fuel issues store only the TTC amount (`engin_sortie_carburant.prix_ttc`): HT is derived with the TVA of the fuel article. The phone "Synthèse" (Magasin > Achats) uses the same rules: one basis at a time (TTC by default, switch to HT).
+
 In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon.
 
 ## Offline use on the phone
