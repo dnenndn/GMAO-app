@@ -30,7 +30,7 @@
     <div class="seg"><button type="button" data-mode="tous" class="on">Tous les mouvements</button><button type="button" data-mode="non_utilises">Achetés non utilisés</button></div>
     <label>Recherche<input id="q" placeholder="Code ou désignation…" size="26"></label>
     <span class="spacer"></span>
-    <button type="button" id="csv">Exporter (Excel/CSV)</button><button type="button" id="print">Imprimer</button>
+    <button type="button" id="reload">Actualiser</button><button type="button" id="csv">Exporter (Excel/CSV)</button><button type="button" id="print">Imprimer</button>
   </div>
   <div id="err" class="err"></div><div id="msg" class="msg"></div>
   <table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
@@ -56,6 +56,12 @@
   </div>
 </main>
 <script>
+// Answers are kept 5 minutes in the page: going back to a period / view already opened is instant. "Actualiser" (fresh) always asks again.
+window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
+  return async (url, fresh) => { const c = C.get(url); if (!fresh && c && Date.now() - c.t < TTL) return c.d;
+    const r = await fetch(url); const d = await r.json().catch(() => ({})); if (!r.ok) { const e = new Error(d.error || (r.status === 403 ? "Accès refusé : page réservée au réseau de l'entreprise." : 'Erreur.')); throw e; }
+    C.set(url, { t: Date.now(), d }); if (C.size > 60) C.delete(C.keys().next().value); return d; }; })();
+</script><script>
 (function () {
   const $ = (id) => document.getElementById(id);
   const COLS = [['code', 'Code'], ['designation', 'Désignation'], ['stock', 'Stock'], ['recu', 'Reçu'], ['achete', 'Acheté (BL)'], ['sorti', 'Sorti'], ['retourne', 'Retours'], ['solde', 'Solde']];
@@ -68,14 +74,11 @@
   $('from').value = iso(start); $('to').value = iso(today);
 
   let timer = null;
-  async function load() {
+  async function load(fresh) {
     $('err').textContent = ''; $('msg').textContent = 'Chargement…';
     const q = new URLSearchParams({ from: $('from').value, to: $('to').value, mode: st.mode, search: $('q').value.trim() });
     try {
-      const r = await fetch('/api/pc/comparaison?' + q);
-      const d = await r.json().catch(() => ({}));
-      if (r.status === 403) throw new Error(d.error || "Accès refusé : page réservée au réseau de l'entreprise.");
-      if (!r.ok) throw new Error(d.error || 'Erreur.');
+      const d = await window.pcGet('/api/pc/comparaison?' + q, fresh);
       st.rows = d.rows; st.totaux = d.totaux; st.tronque = d.tronque; draw();
       $('msg').textContent = `${d.rows.length} article(s) · du ${d.from} au ${d.to}` + (d.tronque ? ' · liste limitée aux 500 premiers : réduisez la période ou cherchez un article.' : '');
     } catch (x) { $('err').textContent = x.message; $('msg').textContent = ''; }
@@ -94,8 +97,9 @@
       : "Reçu = quantité en bon état reçue au magasin (réceptions). Acheté (BL) = bons de livraison fournisseur, donné à titre de comparaison. Sorti = BSM. Retours = BRM. Solde = Reçu + Retours − Sorti. Les entrées manuelles de stock ne sont pas comptées.";
   }
   const again = () => { clearTimeout(timer); timer = setTimeout(load, 350); };
-  $('from').onchange = $('to').onchange = load; $('q').oninput = again;
+  $('from').onchange = $('to').onchange = () => load(); $('q').oninput = again;
   document.querySelectorAll('[data-mode]').forEach((b) => { b.onclick = () => { st.mode = b.dataset.mode; document.querySelectorAll('[data-mode]').forEach((x) => x.classList.toggle('on', x === b)); load(); }; });
+  $('reload').onclick = () => load(true);
   $('print').onclick = () => window.print();
   $('csv').onclick = () => {
     const cell = (v) => { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
@@ -135,22 +139,21 @@
     depLoad();
   }; });
   $('dep-from').onchange = $('dep-to').onchange = () => { $('dep-year').value = ''; depLoad(); };
-  $('dep-src').onchange = depLoad; $('dep-reload').onclick = depLoad;
+  $('dep-src').onchange = () => depLoad(); $('dep-reload').onclick = () => depLoad(true);
   const seg = (id, key) => { $(id).querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => { D[key] = b.dataset.k; $(id).querySelectorAll('[data-k]').forEach((x) => x.classList.toggle('on', x === b));
     if (key === 'niv') depLoad(); else draw(); }; }); };
   seg('dep-niv', 'niv'); seg('dep-tax', 'tax'); seg('dep-view', 'view');
 
   function depOpen() { if (!D.data) depLoad(); }
 
-  async function depLoad() {
+  async function depLoad(fresh) {
     $('dep-err').textContent = ''; $('dep-msg').textContent = 'Chargement…';
     const q = new URLSearchParams({ from: $('dep-from').value, to: $('dep-to').value, source: $('dep-src').value, niveau: D.niv });
     try {
-      const r = await fetch('/api/pc/depenses?' + q);
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || 'Erreur.');
+      const d = await window.pcGet('/api/pc/depenses?' + q, fresh);
       D.data = d; draw();
       $('dep-msg').textContent = `Du ${d.from} au ${d.to} · ${d.months.length} mois`;
+      const o = new URLSearchParams(q); o.set('niveau', D.niv === 'general' ? 'famille' : 'general'); window.pcGet('/api/pc/depenses?' + o).catch(() => {});
     } catch (x) { $('dep-err').textContent = x.message; $('dep-msg').textContent = ''; }
   }
 

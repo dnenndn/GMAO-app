@@ -174,6 +174,8 @@ The second tab of `/comparaison` gives the magasin spendings month by month, **G
 
 **Feuillard** (strapping): the same tab ends with a FEUILLARD block of **quantities** per month (entrées, sorties production, retours, retours fournisseur; per article in "Par famille"). The strapping database holds no price or VAT, so no amount is given for it and it is not in the money totals. If that database is unreachable the money tables still show.
 
+Speed: the page keeps every answer for 5 minutes, so coming back to a period or view already opened (Général / Par famille, an earlier month) is instant; the other view is fetched in the background. "Actualiser" always asks the server again. TTC / HT and month / total switches never ask the server.
+
 VAT rules (same as the desktop, `backend_achat.cs`): HT = quantity x unit price HT x (1 - discount/100); TTC = HT x (1 + TVA/100), with TVA from the article (Gestion de stock > Articles, "TVA (%)") for orders and delivery notes, and from the invoice for the Factures base. An article without TVA counts as 0 %. Fuel issues store only the TTC amount (`engin_sortie_carburant.prix_ttc`): HT is derived with the TVA of the fuel article. The phone "Synthèse" (Magasin > Achats) uses the same rules: one basis at a time (TTC by default, switch to HT).
 
 In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon.
