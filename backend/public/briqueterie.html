@@ -110,13 +110,34 @@
   const S = { data: null, month: null, gmao: new Map(), gPending: new Set() };
   const REFRESH_MS = 2 * 60 * 1000;
 
+  // Without the Excel file (not configured, not found, unreadable) the page runs on the
+  // GMAO production reports alone: same days, no sales and no breakage rate.
+  async function loadGmaoOnly(why) {
+    const t = new Date(), pad = (n) => String(n).padStart(2, '0');
+    const r = await fetch(`/api/pc/briqueterie/gmao?from=${t.getFullYear()}-01-01&to=${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`);
+    const g = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`${why} — ${g.error || 'Base GMAO inaccessible.'}`);
+    const days = g.days.filter((x) => x.sortie_wg || x.fab_wg).map((x) => {
+      const k = (n) => Object.entries(x.sortie_fours).filter(([name]) => kilnNo(name) === n).reduce((a, [, v]) => a + v, 0);
+      const prods = Object.keys(x.sortie_produits).filter((p) => x.sortie_produits[p]);
+      return { date: x.date, month: x.date.slice(0, 7), product: prods.join('+'), prod_wg: x.fab_wg, four1_wg: k(1), four2_wg: k(2), sortie_wg: x.sortie_wg,
+        pcs_b12: null, pcs_h16: null, pcs_total: x.sortie_pcs, vente_emb: null, vente_vrac: null, postes: x.postes_liste };
+    });
+    return { gmaoOnly: true, why, modified: JSON.stringify(days.map((x) => [x.date, x.sortie_wg, x.prod_wg])), days, casse: [], warnings: [] };
+  }
+
   async function load() {
     try {
       const r = await fetch('/api/pc/briqueterie');
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || (r.status === 403 ? "Accès refusé : page réservée au réseau de l'entreprise." : 'Erreur.'));
+      let d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (r.status === 403) throw new Error("Accès refusé : page réservée au réseau de l'entreprise.");
+        d = await loadGmaoOnly(d.error || 'Fichier Excel illisible.');
+      }
       const changed = !S.data || S.data.modified !== d.modified;
-      S.data = d; $('err').hidden = true; S.gmao.clear();
+      S.data = d; S.gmao.clear();
+      $('err').hidden = !d.gmaoOnly; $('err').textContent = d.gmaoOnly ? `${d.why} En attendant, la page affiche les rapports de production de la base GMAO (sans ventes ni taux de casse).` : '';
+      if (!d.days.length) throw new Error(d.gmaoOnly ? `${d.why} Aucun rapport de production GMAO cette année.` : 'Aucun jour lu dans le fichier.');
       const months = [...new Set(d.days.map((x) => x.month))];
       if (!S.month || !months.includes(S.month) || (changed && S.month === S.lastMonth)) S.month = months[months.length - 1];
       S.lastMonth = months[months.length - 1];
@@ -125,7 +146,8 @@
       draw();
     } catch (x) { $('err').textContent = x.message; $('err').hidden = false; }
     const when = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-    $('src').textContent = S.data
+    $('src').textContent = S.data && S.data.gmaoOnly ? `Base GMAO (rapports de production) · vérifié à ${when} (toutes les 2 min)`
+      : S.data
       ? `Fichier ${S.data.file}${S.data.sheet ? ' · feuille ' + S.data.sheet : ''} · enregistré le ${new Date(S.data.modified).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} · vérifié à ${when} (toutes les 2 min)`
       : `Vérifié à ${when}`;
   }
@@ -150,7 +172,7 @@
       const late = Math.round((today - new Date(last.date + 'T12:00:00')) / 86400000) - 1;
       $('status').hidden = false;
       $('status').classList.toggle('late', late > 0);
-      $('status').textContent = `Dernier jour saisi : ${dLong(last.date)} — ${int(last.sortie_wg)} wagons sortis (${int(last.pcs_total)} pièces), ventes ${int(last.vente_emb + last.vente_vrac)} pièces.`
+      $('status').textContent = `Dernier jour saisi : ${dLong(last.date)} — ${int(last.sortie_wg)} wagons sortis (${int(last.pcs_total)} pièces)` + (d.gmaoOnly ? '.' : `, ventes ${int(last.vente_emb + last.vente_vrac)} pièces.`)
         + (late > 0 ? ` ${late} jour${late > 1 ? 's' : ''} sans saisie depuis.` : '');
     }
     const months = [...new Set(d.days.map((x) => x.month))];
@@ -162,10 +184,10 @@
     const avgPrev = prev && prev.days ? prev.pcs / prev.days : null, avg = cur.days ? cur.pcs / cur.days : 0;
     const ch = avgPrev ? ((avg - avgPrev) / avgPrev) * 100 : null;
     $('k-avg-s').innerHTML = ch === null ? 'pièces / jour' : `pièces / jour · <span class="${ch >= 0 ? 'up' : 'down'}">${signed(ch)}</span> vs ${esc(MOIS_L[+months[pi - 1].slice(5) - 1])}`;
-    $('k-sales').textContent = mio(cur.sales);
-    $('k-sales-s').textContent = cur.pcs ? `${pct((cur.sales / cur.pcs) * 100)} de la sortie fours` : '';
+    $('k-sales').textContent = d.gmaoOnly ? '—' : mio(cur.sales);
+    $('k-sales-s').textContent = d.gmaoOnly ? 'pas dans la base GMAO (fichier Excel)' : cur.pcs ? `${pct((cur.sales / cur.pcs) * 100)} de la sortie fours` : '';
     $('k-casse').textContent = cur.casse === null ? '—' : pct(cur.casse);
-    $('k-casse-s').innerHTML = cur.casse === null ? 'pas encore saisi pour ce mois'
+    $('k-casse-s').innerHTML = cur.casse === null ? (d.gmaoOnly ? 'pas dans la base GMAO (fichier Excel)' : 'pas encore saisi pour ce mois')
       : prev && prev.casse !== null ? `<span class="${cur.casse <= prev.casse ? 'up' : 'down'}">${pct(prev.casse)}</span> le mois précédent` : '';
     $('d-title').textContent = mLong(m);
     drawDays(cur.rows);
@@ -243,12 +265,14 @@
       f.add('rect', { x: x(i) - bw / 2, width: bw, y: y(r.pcs), height: y(0) - y(r.pcs), rx: 2, fill: 'var(--c1)', class: r.m === S.month ? 'sel' : '' , opacity: r.m === S.month ? 1 : 0.75 });
       if (step > 26 || i % 2 === 0) { const t = f.add('text', { x: x(i), y: f.H - 6, 'text-anchor': 'middle' }); t.textContent = mShort(r.m); }
     });
-    f.add('polyline', { points: ms.map((r, i) => `${x(i)},${y(r.sales)}`).join(' '), fill: 'none', stroke: 'var(--c4)', 'stroke-width': 2 });
-    ms.forEach((r, i) => f.add('circle', { cx: x(i), cy: y(r.sales), r: 3, fill: 'var(--c4)' }));
+    if (!S.data.gmaoOnly) {
+      f.add('polyline', { points: ms.map((r, i) => `${x(i)},${y(r.sales)}`).join(' '), fill: 'none', stroke: 'var(--c4)', 'stroke-width': 2 });
+      ms.forEach((r, i) => f.add('circle', { cx: x(i), cy: y(r.sales), r: 3, fill: 'var(--c4)' }));
+    }
     ms.forEach((r, i) => {
       const h = f.add('rect', { x: x(i) - step / 2, width: step, y: f.m.t, height: f.H - f.m.t - f.m.b, class: 'hit' });
       h.style.cursor = 'pointer';
-      h.addEventListener('mousemove', (ev) => f.showTip(`<b>${esc(mLong(r.m))}</b>Sortie fours : ${int(r.pcs)}<br>Ventes : ${int(r.sales)}<br>${r.days} jours saisis`, ev));
+      h.addEventListener('mousemove', (ev) => f.showTip(`<b>${esc(mLong(r.m))}</b>Sortie fours : ${int(r.pcs)}<br>${S.data.gmaoOnly ? '' : `Ventes : ${int(r.sales)}<br>`}${r.days} jours saisis`, ev));
       h.addEventListener('mouseleave', f.hideTip);
       h.addEventListener('click', () => { S.month = r.m; $('month').value = r.m; draw(); });
     });
@@ -286,11 +310,11 @@
     for (let day = 1; day <= last; day++) {
       const date = `${m}-${String(day).padStart(2, '0')}`, r = have.get(date);
       if (!r) { out.push(`<tr class="miss"><td>${esc(dShort(date))}</td><td colspan="8" style="text-align:left">non saisi</td></tr>`); continue; }
-      out.push(`<tr><td>${esc(dShort(date))}</td><td>${esc(r.product)}</td><td>${r.prod_wg.toLocaleString('fr-FR')}</td><td>${int(r.four1_wg)}</td><td>${int(r.four2_wg)}</td><td>${int(r.sortie_wg)}</td><td>${int(r.pcs_total)}</td><td>${int(r.vente_emb)}</td><td>${int(r.vente_vrac)}</td></tr>`);
+      out.push(`<tr><td>${esc(dShort(date))}</td><td>${esc(r.product)}</td><td>${r.prod_wg.toLocaleString('fr-FR')}</td><td>${int(r.four1_wg)}</td><td>${int(r.four2_wg)}</td><td>${int(r.sortie_wg)}</td><td>${int(r.pcs_total)}</td><td>${r.vente_emb == null ? '—' : int(r.vente_emb)}</td><td>${r.vente_vrac == null ? '—' : int(r.vente_vrac)}</td></tr>`);
     }
     out.reverse(); // latest day first
     const s = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
-    if (rows.length) out.push(`<tr class="tot"><td>Total</td><td>${rows.length} jours</td><td>${int(s('prod_wg'))}</td><td>${int(s('four1_wg'))}</td><td>${int(s('four2_wg'))}</td><td>${int(s('sortie_wg'))}</td><td>${int(s('pcs_total'))}</td><td>${int(s('vente_emb'))}</td><td>${int(s('vente_vrac'))}</td></tr>`);
+    if (rows.length) out.push(`<tr class="tot"><td>Total</td><td>${rows.length} jours</td><td>${int(s('prod_wg'))}</td><td>${int(s('four1_wg'))}</td><td>${int(s('four2_wg'))}</td><td>${int(s('sortie_wg'))}</td><td>${int(s('pcs_total'))}</td><td>${S.data.gmaoOnly ? '—' : int(s('vente_emb'))}</td><td>${S.data.gmaoOnly ? '—' : int(s('vente_vrac'))}</td></tr>`);
     $('tbody').innerHTML = out.join('');
   }
 
@@ -310,7 +334,7 @@
     if (S.month === m) drawGmao();
   }
   function drawGmao() {
-    const m = S.month; $('p-gmao').hidden = false; $('g-title').textContent = mLong(m);
+    const m = S.month; $('p-gmao').hidden = !!S.data.gmaoOnly; if (S.data.gmaoOnly) return; $('g-title').textContent = mLong(m);
     const g = S.gmao.get(m);
     if (!g) { $('g-sum').textContent = 'Chargement…'; $('g-head').innerHTML = ''; $('g-body').innerHTML = ''; $('g-err').hidden = true; gLoad(m); return; }
     $('g-err').hidden = !g.error; $('g-err').textContent = g.error || '';
