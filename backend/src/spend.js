@@ -1,8 +1,5 @@
 // Spending insights for the Dépenses page and the spending alerts (achats = deliveries, TTC unless said otherwise).
-const { sql, getPool } = require('./db');
-const { getAppPool } = require('./appDb');
-const { notifyRoles } = require('./push');
-const { MONEY_ROLES } = require('./roles');
+const { sql } = require('./db');
 
 const A = () => require('./routes/achats');            // loaded late: achats.js does not load this file
 const iso = (d) => d.toISOString().slice(0, 10);
@@ -11,7 +8,6 @@ const utc = (y, m, d) => new Date(Date.UTC(y, m, d));
 const daysIn = (y, m) => new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
 const fr = (x) => Math.round(Number(x || 0)).toLocaleString('fr-FR');
 const MONTHS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
-const R_SPEND = (process.env.SPEND_ALERT_ROLES || '').split(',').map((s) => s.trim()).filter(Boolean);
 const LEVELS = (process.env.SPEND_ALERT_PCT || '80,100').split(',').map(Number).filter((n) => n > 0).sort((a, b) => a - b);
 const FORECAST_PCT = Number(process.env.SPEND_FORECAST_PCT || 120), FORECAST_FROM_DAY = Number(process.env.SPEND_FORECAST_FROM_DAY || 10);
 
@@ -34,7 +30,9 @@ async function pace(pool, now = new Date(), source = 'livraisons') {
   const row = (d, k) => d.rows.find((x) => x.key === `${k}:achat`);
   const scopes = [scope('total', 'TOTAL ACHATS', wide.totaux[0], same.totaux[0])];
   for (const [k, label] of A().insightsSql.CATS) scopes.push(scope(k, label, row(wide, k), row(same, k)));
-  return { month: `${y}-${String(m + 1).padStart(2, '0')}`, month_name: MONTHS_FR[m], prev_month_name: MONTHS_FR[pm.getUTCMonth()], day, days_in_month: dim, source, scopes };
+  const out = { month: `${y}-${String(m + 1).padStart(2, '0')}`, month_name: MONTHS_FR[m], prev_month_name: MONTHS_FR[pm.getUTCMonth()], day, days_in_month: dim, source, scopes };
+  out.alerts = buildAlerts(out);
+  return out;
 }
 
 // Same article bought dearer than last time, and purchases far above the usual size for their famille.
@@ -68,40 +66,24 @@ async function priceWatch(pool, from, to, minPct = 5, bigX = 3) {
   };
 }
 
-async function alreadySent(type, key) {
-  const p = await getAppPool();
-  return (await p.request().input('t', sql.NVarChar, type).input('k', sql.Int, key).query('select 1 as x from app_notification_log where type = @t and id_ref = @k')).recordset.length > 0;
-}
-
-// Alerts: this month's spending reaches 80 % then 100 % of last month's (overall and per category), or the pace points well above it.
-// One alert per month, scope and level (nothing is sent twice, and a level already passed is not announced after a higher one).
-async function checkSpendAlerts(now = new Date(), pool = null) {
-  pool = pool || await getPool();
-  const p = await pace(pool, now);
-  const roles = R_SPEND.length ? R_SPEND : MONEY_ROLES; const ym = Number(p.month.replace('-', ''));
-  let sent = 0;
-  for (const [i, sc] of p.scopes.entries()) {
+// Alerts shown on the PC page (bell + pop-up): this month's spending reaches 80 % then 100 % of last month's (overall and per
+// category), or the pace points well above it. Computed on the fly from the figures: nothing is stored on the server.
+function buildAlerts(p) {
+  const out = [];
+  for (const sc of p.scopes) {
     const prev = sc.prev_full.ttc; if (!(prev > 0)) continue;
-    const ratio = sc.mtd.ttc / prev * 100;
-    const reached = LEVELS.filter((l) => ratio >= l).pop();
+    const ratio = sc.mtd.ttc / prev * 100; const reached = LEVELS.filter((l) => ratio >= l).pop();
     const where = sc.key === 'total' ? 'Achats' : `Achats ${sc.label.toLowerCase()}`;
     if (reached) {
-      const key = ym * 100 + i * 10 + (LEVELS.indexOf(reached) + 1);
-      if (!(await alreadySent('spend_alert', key))) {
-        await notifyRoles(roles, { type: 'spend_alert', idRef: key, title: reached >= 100 ? `Dépenses : ${p.prev_month_name} déjà égalé` : `Dépenses : ${reached} % de ${p.prev_month_name}`,
-          body: `${where} TTC de ${p.month_name} : ${fr(sc.mtd.ttc)} au jour ${p.day}/${p.days_in_month}, soit ${Math.round(ratio)} % de ${p.prev_month_name} (${fr(prev)}).` });
-        sent++;
-      }
+      out.push({ key: `${p.month}|${sc.key}|${reached}`, scope: sc.key, level: reached, severity: reached >= 100 ? 'high' : 'warn',
+        title: reached >= 100 ? `${where} : ${p.prev_month_name} déjà égalé` : `${where} : ${reached} % de ${p.prev_month_name} atteints`,
+        body: `${where} TTC de ${p.month_name} : ${fr(sc.mtd.ttc)} au jour ${p.day}/${p.days_in_month}, soit ${Math.round(ratio)} % de ${p.prev_month_name} (${fr(prev)}).` });
     } else if (sc.key === 'total' && p.day >= FORECAST_FROM_DAY && sc.projection.ttc >= prev * FORECAST_PCT / 100) {
-      const key = ym * 100 + i * 10 + 9;
-      if (!(await alreadySent('spend_forecast', key))) {
-        await notifyRoles(roles, { type: 'spend_forecast', idRef: key, title: 'Dépenses : rythme élevé',
-          body: `Au rythme actuel, les achats TTC de ${p.month_name} atteindraient ${fr(sc.projection.ttc)} (${Math.round(sc.projection.ttc / prev * 100)} % de ${p.prev_month_name}, ${fr(prev)}). Déjà ${fr(sc.mtd.ttc)} au jour ${p.day}.` });
-        sent++;
-      }
+      out.push({ key: `${p.month}|total|forecast`, scope: 'total', level: 'forecast', severity: 'warn', title: 'Achats : rythme élevé',
+        body: `Au rythme actuel, les achats TTC de ${p.month_name} atteindraient ${fr(sc.projection.ttc)} (${Math.round(sc.projection.ttc / prev * 100)} % de ${p.prev_month_name}, ${fr(prev)}). Déjà ${fr(sc.mtd.ttc)} au jour ${p.day}.` });
     }
   }
-  return sent;
+  return out;
 }
 
-module.exports = { pace, priceWatch, checkSpendAlerts };
+module.exports = { pace, priceWatch, buildAlerts };

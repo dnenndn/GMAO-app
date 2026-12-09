@@ -24,10 +24,16 @@
   h3 { font-size:14px; margin:14px 2px 6px } .up { color:var(--bad); font-weight:600 } .down { color:var(--good); font-weight:600 }
   .meter { display:inline-block; width:90px; height:8px; background:var(--line); border-radius:4px; vertical-align:middle; margin-left:6px; overflow:hidden } .meter i { display:block; height:100%; background:var(--good) } .meter i.w { background:#e0a100 } .meter i.b { background:var(--bad) }
   #dep-pace table td:first-child,#cmp-table td:first-child { text-align:left } #cmp-table td,#cmp-table th,#px-up td,#px-up th,#px-big td,#px-big th { text-align:right } #px-up td:nth-child(-n+3),#px-big td:nth-child(-n+3),#px-up th:nth-child(-n+3),#px-big th:nth-child(-n+3) { text-align:left; white-space:normal }
+  header { position:relative } #bell { position:relative; font-size:18px; padding:4px 10px } #bell-n { position:absolute; top:-6px; right:-6px; background:var(--bad); color:#fff; border-radius:10px; font-size:11px; min-width:18px; padding:1px 5px; text-align:center }
+  #bell-panel { position:fixed; top:54px; right:16px; width:min(420px,92vw); max-height:70vh; overflow:auto; z-index:20; box-shadow:0 6px 24px rgba(0,0,0,.25) } #bell-panel .al { border-top:1px solid var(--line); padding:8px 0 } #bell-panel .al:first-of-type { border-top:0 } #bell-panel .al b { display:block } #bell-panel .al small { color:var(--mute) }
+  #bell-panel .al.high b { color:var(--bad) } #bell-panel .al.warn b { color:#b87a00 } #bell-panel .new { background:var(--bad); color:#fff; border-radius:8px; font-size:10px; padding:1px 6px; margin-left:6px }
+  #toasts { position:fixed; top:60px; right:16px; z-index:30; display:flex; flex-direction:column; gap:8px; width:min(380px,92vw) } .toast { background:var(--panel); border:1px solid var(--line); border-left:5px solid #e0a100; border-radius:8px; padding:10px 12px; box-shadow:0 6px 24px rgba(0,0,0,.3); cursor:pointer } .toast.high { border-left-color:var(--bad) } .toast b { display:block; margin-bottom:2px }
+  @media print { #bell, #bell-panel, #toasts { display:none } }
   [hidden] { display:none !important } .spacer { flex:1 }
   @media print { header nav, #dep-sub, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
-<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav></header>
+<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav><button type="button" id="bell" title="Alertes de dépenses" aria-label="Alertes de dépenses">🔔<span id="bell-n" hidden></span></button></header>
+<div id="bell-panel" class="card" hidden></div><div id="toasts"></div>
 <main id="app">
   <div class="bar">
     <label>Du<input type="date" id="from"></label><label>Au<input type="date" id="to"></label>
@@ -284,8 +290,41 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
         + `<td>${ratio == null ? '—' : Math.round(ratio) + ' %'}<span class="meter"><i class="${cls}" style="width:${Math.min(100, ratio || 0)}%"></i></span></td><td>${money(sc.avg3[b])}</td><td class="${proj}">${money(sc.projection[b])}</td></tr>`;
     }).join('');
     $('dep-pace').innerHTML = `<h3>Ce mois-ci : ${esc(P.month_name)} (jour ${P.day} sur ${P.days_in_month}) · achats ${BN()}</h3><div style="overflow-x:auto"><table><thead><tr><th style="text-align:left;cursor:default">Catégorie</th><th>Depuis le 1er</th><th>${esc(P.prev_month_name)} (même jour)</th><th>Écart</th><th>${esc(P.prev_month_name)} (mois complet)</th><th>Atteint</th><th>Moyenne des 3 mois</th><th>Projection fin de mois</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      + `<div class="note">Une alerte (notification) part vers les responsables quand le mois en cours atteint 80 % puis 100 % du mois précédent, ou quand le rythme annonce un dépassement. Projection = rythme moyen par jour jusqu'ici × jours du mois (indicative : les achats arrivent par à-coups).</div>`;
+      + `<div class="note">La cloche 🔔 en haut de la page vous prévient quand le mois en cours atteint 80 % puis 100 % du mois précédent, ou quand le rythme annonce un dépassement. Projection = rythme moyen par jour jusqu'ici × jours du mois (indicative : les achats arrivent par à-coups).</div>`;
   }
+  // ---- bell: alerts computed by the server from the figures (this month vs last month); checked when the page opens and every 5 minutes
+  const SEEN = 'gmao_spend_seen'; const seenSet = () => { try { return new Set(JSON.parse(localStorage.getItem(SEEN) || '[]')); } catch (e) { return new Set(); } };
+  const toasted = new Set(); let bellD = null;
+  const bellNew = () => { const sn = seenSet(); return ((bellD && bellD.alerts) || []).filter((a) => !sn.has(a.key)); };
+  function drawBell() {
+    const n = bellNew().length; const el = $('bell-n'); el.hidden = !n; el.textContent = n; $('bell').title = n ? `${n} nouvelle(s) alerte(s) de dépenses` : 'Alertes de dépenses';
+    if (!$('bell-panel').hidden) drawPanel();
+  }
+  function drawPanel() {
+    const sn = seenSet(); const al = (bellD && bellD.alerts) || [];
+    $('bell-panel').innerHTML = `<h3>Alertes de dépenses${bellD ? ' · ' + esc(bellD.month_name) : ''}</h3>` + (al.length ? al.map((a) => `<div class="al ${a.severity}"><b>${esc(a.title)}${sn.has(a.key) ? '' : '<span class="new">nouveau</span>'}</b>${esc(a.body)}</div>`).join('')
+      : '<div class="note">Aucune alerte : les achats du mois restent sous 80 % du mois précédent et le rythme n\'annonce pas de dépassement.</div>')
+      + '<div class="note">Les alertes se déclenchent à 80 % puis 100 % du total du mois précédent (total et par catégorie), et quand le rythme annonce un dépassement. Mise à jour toutes les 5 minutes tant que cette page est ouverte.</div>'
+      + (window.isSecureContext && window.Notification && Notification.permission === 'default' ? '<button type="button" id="bell-perm">Activer les notifications du navigateur</button>' : '');
+    const bp = $('bell-perm'); if (bp) bp.onclick = async () => { await Notification.requestPermission(); drawPanel(); };
+  }
+  function toast(a) {
+    const t = document.createElement('div'); t.className = 'toast ' + a.severity; t.innerHTML = `<b>🔔 ${esc(a.title)}</b>${esc(a.body)}`;
+    t.onclick = () => { t.remove(); openBell(); }; $('toasts').appendChild(t); setTimeout(() => t.remove(), 20000);
+    try { if (window.isSecureContext && window.Notification && Notification.permission === 'granted') new Notification(a.title, { body: a.body }); } catch (e) { /* not available */ }
+  }
+  function openBell() { drawPanel(); $('bell-panel').hidden = false; const al = (bellD && bellD.alerts) || []; const sn = seenSet(); al.forEach((a) => sn.add(a.key)); try { localStorage.setItem(SEEN, JSON.stringify([...sn].slice(-200))); } catch (e) { /* storage full */ } drawBellBadge(); }
+  const drawBellBadge = () => { const el = $('bell-n'); const n = bellNew().length; el.hidden = !n; el.textContent = n; };
+  $('bell').onclick = () => { if (!$('bell-panel').hidden) { $('bell-panel').hidden = true; drawBell(); } else openBell(); };
+  document.addEventListener('click', (e) => { if (!$('bell-panel').hidden && !e.target.closest('#bell-panel, #bell, .toast')) { $('bell-panel').hidden = true; drawBell(); } });
+  async function bellPoll(fresh) {
+    try { bellD = await window.pcGet('/api/pc/depenses/pace?source=livraisons', fresh); } catch (e) { return; }
+    if (src() === 'livraisons') { pace = bellD; drawPace(); }
+    drawBell();
+    bellNew().filter((a) => !toasted.has(a.key)).forEach((a) => { toasted.add(a.key); toast(a); });
+  }
+  bellPoll(); setInterval(() => { if (!document.hidden) bellPoll(true); }, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) bellPoll(); });
   document.querySelectorAll('#tabs [data-t="dep"]').forEach((b) => b.addEventListener('click', () => paceLoad()));
   $('dep-src').addEventListener('change', () => { paceLoad(); if (!$('dep-cmp').hidden) cmpLoad(); });
   $('dep-reload').addEventListener('click', () => paceLoad(true));
