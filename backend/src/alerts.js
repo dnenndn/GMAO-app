@@ -57,6 +57,8 @@ async function checkDailyAlerts(now = new Date()) {
       sent++;
     }
   }
+  try { sent += await require('./spend').checkSpendAlerts(now, pool); }   // spending vs last month (own dedup keys)
+  catch (err) { console.error('[alerts] spending check failed:', err.message); }
   return sent;
 }
 

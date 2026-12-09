@@ -20,8 +20,12 @@
   .neg { color:var(--bad); font-weight:600 } .pos { color:var(--good) } .note,.msg { color:var(--mute); font-size:12px; margin:8px 2px } .err { color:var(--bad); margin:8px 2px }
   #dep-table th,#dep-table td { text-align:right } #dep-table th:first-child,#dep-table td:first-child { text-align:left; position:sticky; left:0; background:var(--panel); min-width:210px; white-space:normal }
   #dep-table tr.sec td { font-weight:700; background:var(--bg); text-align:left } #dep-table tr.tot td { font-weight:700; background:var(--bg) } #dep-table td.tot { font-weight:600 }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-bottom:12px } .card h3 { margin:0 0 6px; font-size:14px }
+  h3 { font-size:14px; margin:14px 2px 6px } .up { color:var(--bad); font-weight:600 } .down { color:var(--good); font-weight:600 }
+  .meter { display:inline-block; width:90px; height:8px; background:var(--line); border-radius:4px; vertical-align:middle; margin-left:6px; overflow:hidden } .meter i { display:block; height:100%; background:var(--good) } .meter i.w { background:#e0a100 } .meter i.b { background:var(--bad) }
+  #dep-pace table td:first-child,#cmp-table td:first-child { text-align:left } #cmp-table td,#cmp-table th,#px-up td,#px-up th,#px-big td,#px-big th { text-align:right } #px-up td:nth-child(-n+3),#px-big td:nth-child(-n+3),#px-up th:nth-child(-n+3),#px-big th:nth-child(-n+3) { text-align:left; white-space:normal }
   [hidden] { display:none !important } .spacer { flex:1 }
-  @media print { header nav, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
+  @media print { header nav, #dep-sub, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
 <header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav></header>
 <main id="app">
@@ -38,6 +42,9 @@
 </main>
 <main id="dep" hidden>
   <div id="dep-app">
+    <div id="dep-pace" class="card"></div>
+    <nav id="dep-sub" class="seg" style="margin-bottom:12px"><button type="button" data-p="main" class="on">Dépenses</button><button type="button" data-p="cmp">Comparer deux mois</button><button type="button" data-p="prix">Hausses de prix et gros achats</button></nav>
+    <div id="dep-main">
     <div class="bar">
       <label>Du<input type="date" id="dep-from"></label><label>Au<input type="date" id="dep-to"></label>
       <label>Année<select id="dep-year"></select></label>
@@ -53,6 +60,31 @@
     <div id="dep-err" class="err"></div><div id="dep-msg" class="msg"></div>
     <div style="overflow-x:auto"><table id="dep-table"><thead></thead><tbody></tbody></table></div>
     <div id="dep-basis-note" class="note"></div>
+    </div>
+    <div id="dep-cmp" hidden>
+      <div class="bar">
+        <label>Mois à analyser<input type="month" id="cmp-a"></label><label>Comparé à<input type="month" id="cmp-b"></label>
+        <div class="seg" id="cmp-quick"><button type="button" data-q="prev">Mois précédent</button><button type="button" data-q="year">Même mois l'an dernier</button></div>
+        <label id="cmp-same-l" hidden style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="cmp-same" checked> À jour égal (1er → <span id="cmp-day"></span>)</label>
+        <label>Niveau<span id="cmp-niv" class="seg"><button type="button" data-k="general" class="on">Général</button><button type="button" data-k="famille">Par famille</button></span></label>
+        <span class="spacer"></span><button type="button" id="cmp-csv">Exporter (Excel/CSV)</button><button type="button" id="cmp-print">Imprimer</button>
+      </div>
+      <div id="cmp-err" class="err"></div><div id="cmp-msg" class="msg"></div>
+      <div style="overflow-x:auto"><table id="cmp-table"><thead></thead><tbody></tbody></table></div>
+      <div id="cmp-note" class="note"></div>
+    </div>
+    <div id="dep-prix" hidden>
+      <div class="bar">
+        <label>Du<input type="date" id="px-from"></label><label>Au<input type="date" id="px-to"></label>
+        <label>Hausse minimale (%)<input type="number" id="px-pct" value="5" min="0" max="1000" style="width:80px"></label>
+        <label>Gros achat = × la moyenne<input type="number" id="px-x" value="3" min="1" max="100" step="0.5" style="width:80px"></label>
+        <button type="button" id="px-go" class="primary">Rechercher</button><span class="spacer"></span><button type="button" id="px-csv">Exporter (Excel/CSV)</button><button type="button" id="px-print">Imprimer</button>
+      </div>
+      <div id="px-err" class="err"></div><div id="px-msg" class="msg"></div>
+      <h3>Articles achetés plus cher que la fois précédente</h3><div style="overflow-x:auto"><table id="px-up"><thead></thead><tbody></tbody></table></div>
+      <h3>Achats bien au-dessus de l'habitude de leur famille</h3><div style="overflow-x:auto"><table id="px-big"><thead></thead><tbody></tbody></table></div>
+      <div class="note">Prix net (après remise), hors TVA, comparé au dernier achat du même article avant celui-ci. Un gros achat est une ligne de BL dont le montant HT dépasse la moyenne des lignes de sa famille sur les 12 mois précédents (au moins 5 achats).</div>
+    </div>
   </div>
 </main>
 <script>
@@ -209,6 +241,132 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
     a.download = `depenses_${d.niveau}_${d.source}_${d.from}_${d.to}_${D.tax}${D.view === 'total' ? '_total' : ''}.csv`;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   };
+})();
+</script>
+<script>
+// Dépenses: pace of the month, two months side by side, price rises and big purchases
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const money = (v) => Number(v).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  const pad = (n) => String(n).padStart(2, '0');
+  const basis = () => ((document.querySelector('#dep-tax .on') || {}).dataset || {}).k === 'ht' ? 'ht' : 'ttc';
+  const BN = () => (basis() === 'ht' ? 'HT' : 'TTC');
+  const src = () => $('dep-src').value;
+  const pctTxt = (v) => (v == null ? '—' : (v > 0 ? '+' : '') + v.toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' %');
+  const dFr = (d) => (d ? new Date(d + 'T00:00:00').toLocaleDateString('fr-FR') : '');
+  const mLabel = (k) => { const [y, m] = k.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }); };
+  const cell = (v) => { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const nCsv = (v) => (v == null ? '' : String(Math.round(Number(v) * 1000) / 1000).replace('.', ','));
+  const saveCsv = (name, lines) => { const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+
+  // ---- sub-views
+  document.querySelectorAll('#dep-sub [data-p]').forEach((b) => { b.onclick = () => {
+    document.querySelectorAll('#dep-sub [data-p]').forEach((x) => x.classList.toggle('on', x === b));
+    $('dep-main').hidden = b.dataset.p !== 'main'; $('dep-cmp').hidden = b.dataset.p !== 'cmp'; $('dep-prix').hidden = b.dataset.p !== 'prix';
+    if (b.dataset.p === 'cmp') cmpLoad(); if (b.dataset.p === 'prix' && !px.done) pxLoad();
+  }; });
+
+  // ---- pace of the month
+  let pace = null;
+  async function paceLoad(fresh) {
+    try { pace = await window.pcGet('/api/pc/depenses/pace?source=' + src(), fresh); drawPace(); }
+    catch (e) { $('dep-pace').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  }
+  function drawPace() {
+    if (!pace || !pace.scopes) return; const b = basis(); const P = pace;
+    const rows = P.scopes.map((sc) => {
+      const ratio = sc.prev_full[b] > 0 ? sc.mtd[b] / sc.prev_full[b] * 100 : null; const dv = sc.mtd[b] - sc.prev_same[b]; const dp = sc.prev_same[b] > 0 ? dv / sc.prev_same[b] * 100 : null;
+      const cls = ratio == null ? '' : ratio >= 100 ? 'b' : ratio >= 80 ? 'w' : '';
+      const proj = sc.prev_full[b] > 0 && sc.projection[b] > sc.prev_full[b] * 1.1 ? 'up' : '';
+      return `<tr class="${sc.key === 'total' ? 'tot' : ''}"><td>${esc(sc.label)}</td><td>${money(sc.mtd[b])}</td><td>${money(sc.prev_same[b])}</td><td class="${dv > 0 ? 'up' : 'down'}">${pctTxt(dp)}</td><td>${money(sc.prev_full[b])}</td>`
+        + `<td>${ratio == null ? '—' : Math.round(ratio) + ' %'}<span class="meter"><i class="${cls}" style="width:${Math.min(100, ratio || 0)}%"></i></span></td><td>${money(sc.avg3[b])}</td><td class="${proj}">${money(sc.projection[b])}</td></tr>`;
+    }).join('');
+    $('dep-pace').innerHTML = `<h3>Ce mois-ci : ${esc(P.month_name)} (jour ${P.day} sur ${P.days_in_month}) · achats ${BN()}</h3><div style="overflow-x:auto"><table><thead><tr><th style="text-align:left;cursor:default">Catégorie</th><th>Depuis le 1er</th><th>${esc(P.prev_month_name)} (même jour)</th><th>Écart</th><th>${esc(P.prev_month_name)} (mois complet)</th><th>Atteint</th><th>Moyenne des 3 mois</th><th>Projection fin de mois</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      + `<div class="note">Une alerte (notification) part vers les responsables quand le mois en cours atteint 80 % puis 100 % du mois précédent, ou quand le rythme annonce un dépassement. Projection = rythme moyen par jour jusqu'ici × jours du mois (indicative : les achats arrivent par à-coups).</div>`;
+  }
+  document.querySelectorAll('#tabs [data-t="dep"]').forEach((b) => b.addEventListener('click', () => paceLoad()));
+  $('dep-src').addEventListener('change', () => { paceLoad(); if (!$('dep-cmp').hidden) cmpLoad(); });
+  $('dep-reload').addEventListener('click', () => paceLoad(true));
+  $('dep-tax').addEventListener('click', () => { drawPace(); if (!$('dep-cmp').hidden) drawCmp(); });
+
+  // ---- two months side by side
+  const now = new Date(); const thisMonth = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+  const addM = (k, n) => { const [y, m] = k.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
+  const dim = (k) => { const [y, m] = k.split('-').map(Number); return new Date(y, m, 0).getDate(); };
+  const C = { niv: 'general', a: null, b: null, ra: null, rb: null };
+  $('cmp-a').value = thisMonth; $('cmp-b').value = addM(thisMonth, -1);
+  function cmpRanges() {
+    const a = $('cmp-a').value, b = $('cmp-b').value; if (!a || !b) return null;
+    const cut = a === thisMonth && $('cmp-same').checked; const day = now.getDate();
+    $('cmp-same-l').hidden = a !== thisMonth; $('cmp-day').textContent = day;
+    return { a, b, fa: `${a}-01`, ta: cut ? `${a}-${pad(day)}` : `${a}-${pad(dim(a))}`, fb: `${b}-01`, tb: cut ? `${b}-${pad(Math.min(day, dim(b)))}` : `${b}-${pad(dim(b))}`, cut };
+  }
+  async function cmpLoad(fresh) {
+    const R = cmpRanges(); $('cmp-err').textContent = ''; if (!R) return;
+    $('cmp-msg').textContent = 'Chargement…';
+    const q = (f, t) => `/api/pc/depenses?from=${f}&to=${t}&source=${src()}&niveau=${C.niv}`;
+    try { [C.ra, C.rb] = await Promise.all([window.pcGet(q(R.fa, R.ta), fresh), window.pcGet(q(R.fb, R.tb), fresh)]); C.R = R; drawCmp(); }
+    catch (e) { $('cmp-err').textContent = e.message; $('cmp-msg').textContent = ''; }
+  }
+  function cmpModel() {
+    const b = basis(); const A = C.ra, B = C.rb; const val = (d, key, kind) => { const r = (kind === 'tot' ? d.totaux.find((x) => x.key === key) : d.rows.find((x) => x.key === key)); return r ? Number(r[b][0] || 0) : 0; };
+    const out = []; const line = (label, key, kind, cls) => { const a = val(A, key, kind), bb = val(B, key, kind); out.push({ label, a, b: bb, diff: a - bb, pct: bb > 0 ? (a / bb - 1) * 100 : null, cls }); };
+    if (C.niv === 'general') {
+      out.push({ sec: 'ACHATS' }); A.rows.filter((r) => r.kind === 'achat').forEach((r) => line(r.label, r.key, 'row')); line('TOTAL ACHATS', 'achat', 'tot', 'tot');
+      out.push({ sec: 'CONSOMMATION' }); A.rows.filter((r) => r.kind === 'conso').forEach((r) => line(r.label, r.key, 'row')); line('TOTAL CONSOMMATION', 'conso', 'tot', 'tot');
+    } else {
+      const keys = [...new Set([...A.rows, ...B.rows].map((r) => r.key))]; const tot = (d) => d.rows.reduce((t, r) => t + Number(r[b][0] || 0), 0);
+      keys.map((k) => ({ k, a: val(A, k, 'row'), bb: val(B, k, 'row') })).sort((x, y) => Math.abs(y.a - y.bb) - Math.abs(x.a - x.bb)).forEach((x) => line(x.k, x.k, 'row'));
+      const a = tot(A), bb = tot(B); out.push({ label: 'TOTAL ACHATS', a, b: bb, diff: a - bb, pct: bb > 0 ? (a / bb - 1) * 100 : null, cls: 'tot' });
+    }
+    return out;
+  }
+  function drawCmp() {
+    if (!C.ra || !C.rb) return; const R = C.R; const m = cmpModel();
+    const la = mLabel(R.a) + (R.cut ? ` (1 → ${R.ta.slice(8)})` : ''), lb = mLabel(R.b) + (R.cut ? ` (1 → ${R.tb.slice(8)})` : '');
+    $('cmp-table').querySelector('thead').innerHTML = `<tr><th style="text-align:left;cursor:default">${C.niv === 'general' ? 'Catégorie' : 'Famille'}</th><th>${esc(lb)}</th><th>${esc(la)}</th><th>Écart</th><th>Écart %</th></tr>`;
+    $('cmp-table').querySelector('tbody').innerHTML = m.map((r) => r.sec ? `<tr class="sec"><td colspan="5">${r.sec}</td></tr>`
+      : `<tr class="${r.cls || ''}"><td>${esc(r.label)}</td><td>${money(r.b)}</td><td>${money(r.a)}</td><td class="${r.diff > 0 ? 'up' : r.diff < 0 ? 'down' : ''}">${(r.diff > 0 ? '+' : '') + money(r.diff)}</td><td class="${r.diff > 0 ? 'up' : r.diff < 0 ? 'down' : ''}">${pctTxt(r.pct)}</td></tr>`).join('');
+    $('cmp-msg').textContent = `${mLabel(R.a)} comparé à ${mLabel(R.b)} · ${BN()} · base ${src()}`;
+    $('cmp-note').textContent = `Montants ${BN()}. Rouge = dépense en hausse, vert = en baisse.` + (R.cut ? ` Comparaison « à jour égal » : le mois en cours est comparé aux ${R.ta.slice(8)} premiers jours du mois de référence.` : '');
+  }
+  $('cmp-a').onchange = $('cmp-b').onchange = $('cmp-same').onchange = () => cmpLoad();
+  $('cmp-quick').onclick = (e) => { const q = e.target.dataset && e.target.dataset.q; if (!q) return; const a = $('cmp-a').value || thisMonth; $('cmp-b').value = q === 'prev' ? addM(a, -1) : addM(a, -12); cmpLoad(); };
+  $('cmp-niv').onclick = (e) => { const k = e.target.dataset && e.target.dataset.k; if (!k) return; C.niv = k; document.querySelectorAll('#cmp-niv button').forEach((x) => x.classList.toggle('on', x === e.target)); cmpLoad(); };
+  $('cmp-print').onclick = () => window.print();
+  $('cmp-csv').onclick = () => { if (!C.ra) return; const m = cmpModel(); const R = C.R; let sec = '';
+    const lines = [['Ligne', mLabel(R.b) + (R.cut ? ` (1-${R.tb.slice(8)})` : ''), mLabel(R.a) + (R.cut ? ` (1-${R.ta.slice(8)})` : ''), 'Écart', 'Écart %']];
+    m.forEach((r) => { if (r.sec) { sec = r.sec; return; } lines.push([(sec ? sec + ' · ' : '') + r.label, nCsv(r.b), nCsv(r.a), nCsv(r.diff), r.pct == null ? '' : nCsv(r.pct)]); });
+    saveCsv(`comparaison_depenses_${R.b}_vs_${R.a}_${C.niv}_${basis()}.csv`, lines); };
+
+  // ---- price rises and big purchases
+  const px = { done: false, d: null };
+  $('px-from').value = `${thisMonth}-01`; $('px-to').value = `${thisMonth}-${pad(now.getDate())}`;
+  async function pxLoad(fresh) {
+    $('px-err').textContent = ''; $('px-msg').textContent = 'Chargement…';
+    const q = new URLSearchParams({ from: $('px-from').value, to: $('px-to').value, min_pct: $('px-pct').value || 5, big_x: $('px-x').value || 3 });
+    try { px.d = await window.pcGet('/api/pc/depenses/prix?' + q, fresh); px.done = true; drawPx(); }
+    catch (e) { $('px-err').textContent = e.message; $('px-msg').textContent = ''; }
+  }
+  function drawPx() {
+    const d = px.d; const none = (n) => `<tr><td colspan="${n}" style="text-align:left;color:var(--mute)">Rien à signaler sur la période.</td></tr>`;
+    $('px-up').querySelector('thead').innerHTML = '<tr><th>Article</th><th>Famille</th><th>Fournisseur</th><th>Date</th><th>Qté</th><th>Ancien prix HT</th><th>Nouveau prix HT</th><th>Hausse</th><th>Surcoût HT</th><th>Surcoût TTC</th></tr>';
+    $('px-up').querySelector('tbody').innerHTML = d.rises.length ? d.rises.map((r) => `<tr><td>${esc(r.code)} · ${esc(r.article)}</td><td>${esc(r.famille)}</td><td>${esc(r.fournisseur)}</td><td>${dFr(r.date)}</td><td>${r.qte}</td><td>${money(r.prev_prix)}<br><small>${dFr(r.prev_date)}</small></td><td>${money(r.prix)}</td><td class="up">${pctTxt(r.pct)}</td><td>${money(r.extra_ht)}</td><td>${money(r.extra_ttc)}</td></tr>`).join('') : none(10);
+    $('px-big').querySelector('thead').innerHTML = '<tr><th>Article</th><th>Famille</th><th>Fournisseur</th><th>Date</th><th>Qté</th><th>Montant HT</th><th>Montant TTC</th><th>Habituel (HT)</th><th>Facteur</th></tr>';
+    $('px-big').querySelector('tbody').innerHTML = d.big.length ? d.big.map((r) => `<tr><td>${esc(r.code)} · ${esc(r.article)}</td><td>${esc(r.famille)}</td><td>${esc(r.fournisseur)}</td><td>${dFr(r.date)}</td><td>${r.qte}</td><td>${money(r.ht)}</td><td>${money(r.ttc)}</td><td>${money(r.usual_ht)}</td><td class="up">× ${r.times.toLocaleString('fr-FR', { maximumFractionDigits: 1 })}</td></tr>`).join('') : none(9);
+    const extra = d.rises.reduce((t, r) => t + r.extra_ht, 0);
+    $('px-msg').textContent = `Du ${dFr(d.from)} au ${dFr(d.to)} · ${d.rises.length} hausse(s) (surcoût total ${money(extra)} HT)${d.rises.length >= 300 ? ' — liste limitée aux 300 plus coûteuses' : ''} · ${d.big.length} gros achat(s)`;
+  }
+  $('px-go').onclick = () => pxLoad(true);
+  $('px-print').onclick = () => window.print();
+  $('px-csv').onclick = () => { const d = px.d; if (!d) return;
+    const lines = [['HAUSSES DE PRIX'], ['Code', 'Article', 'Famille', 'Fournisseur', 'Date', 'Qté', 'Ancien prix HT', 'Date ancien prix', 'Nouveau prix HT', 'Hausse %', 'Surcoût HT', 'Surcoût TTC']];
+    d.rises.forEach((r) => lines.push([r.code, r.article, r.famille, r.fournisseur, r.date, nCsv(r.qte), nCsv(r.prev_prix), r.prev_date, nCsv(r.prix), nCsv(r.pct), nCsv(r.extra_ht), nCsv(r.extra_ttc)]));
+    lines.push([], ['GROS ACHATS'], ['Code', 'Article', 'Famille', 'Fournisseur', 'Date', 'Qté', 'Montant HT', 'Montant TTC', 'Habituel HT', 'Facteur']);
+    d.big.forEach((r) => lines.push([r.code, r.article, r.famille, r.fournisseur, r.date, nCsv(r.qte), nCsv(r.ht), nCsv(r.ttc), nCsv(r.usual_ht), nCsv(r.times)]));
+    saveCsv(`prix_et_gros_achats_${d.from}_${d.to}.csv`, lines); };
 })();
 </script>
 </body></html>

@@ -368,18 +368,9 @@ async function feuillardQty(r, months, niveau) {
   }
   return [...rows.values()].map((x) => ({ ...x, qte: x.qte.map(r3), total: r3(x.qte.reduce((a, b) => a + b, 0)) }));
 }
-async function depenses(req, res) {
-  const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
-  if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
-  if (!['general', 'famille'].includes(niveau)) return res.status(400).json({ error: 'Niveau invalide.' });
-  const today = todayUtc();
-  const from = req.query.from ? parseDate(req.query.from) : new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
-  const to = req.query.to ? parseDate(req.query.to) : today;
-  if (!from || !to) return res.status(400).json({ error: 'Dates invalides (format AAAA-MM-JJ).' });
-  if (from > to) return res.status(400).json({ error: 'La date de début est après la date de fin.' });
-  if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
-  try {
-    const pool = await getPool(); const r = { from, to };
+// Spendings month by month (used by the PC page and by the spending alerts). from / to are Dates.
+async function depensesData(pool, { from, to, source, niveau }, withFeuillard = true) {
+  const r = { from, to };
     const months = monthsBetween(from, to); const idx = new Map(months.map((m, i) => [m, i]));
     const [ach, conso, fuel] = await Promise.all([rq2(pool, r).query(achatSql(source, true)), niveau === 'general' ? rq2(pool, r).query(consoSql(true)) : { recordset: [] },
       niveau === 'general' ? rq2(pool, r).query(fuelSql(true)) : { recordset: [] }]);
@@ -400,16 +391,54 @@ async function depenses(req, res) {
     const total = (key, kind) => { const t = line(key, key === 'achat' ? 'TOTAL ACHATS' : 'TOTAL CONSOMMATION', 'total'); out.filter((x) => x.kind === kind).forEach((x) => months.forEach((_, i) => { t.ht[i] += x.ht[i]; t.ttc[i] += x.ttc[i]; })); return done(t); };
     const totaux = niveau === 'general' ? [total('achat', 'achat'), total('conso', 'conso')] : [total('achat', 'achat')];
     let feuillard = null, feuillard_error = null;
-    try { feuillard = await feuillardQty(r, months, niveau); } catch (e) { console.error('achats depenses feuillard error:', e.message); feuillard_error = 'Base feuillard inaccessible.'; }
-    res.json({ from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux, feuillard, feuillard_error });
+    if (withFeuillard) try { feuillard = await feuillardQty(r, months, niveau); } catch (e) { console.error('achats depenses feuillard error:', e.message); feuillard_error = 'Base feuillard inaccessible.'; }
+  return { from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux, feuillard, feuillard_error };
+}
+async function depenses(req, res) {
+  const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
+  if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
+  if (!['general', 'famille'].includes(niveau)) return res.status(400).json({ error: 'Niveau invalide.' });
+  const today = todayUtc();
+  const from = req.query.from ? parseDate(req.query.from) : new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
+  const to = req.query.to ? parseDate(req.query.to) : today;
+  if (!from || !to) return res.status(400).json({ error: 'Dates invalides (format AAAA-MM-JJ).' });
+  if (from > to) return res.status(400).json({ error: 'La date de début est après la date de fin.' });
+  if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
+  try {
+    const pool = await getPool();
+    res.json(await depensesData(pool, { from, to, source, niveau }));
   } catch (err) {
     console.error('achats depenses error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
   }
 }
 router.get('/depenses', depenses);
+async function pace(req, res) {
+  const source = req.query.source || 'livraisons';
+  if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
+  try { res.json(await require('../spend').pace(await getPool(), new Date(), source)); }
+  catch (err) { console.error('achats pace error:', err); res.status(500).json({ error: 'Erreur serveur.' }); }
+}
+async function prix(req, res) {
+  const today = todayUtc();
+  const from = req.query.from ? parseDate(req.query.from) : new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
+  const to = req.query.to ? parseDate(req.query.to) : today;
+  if (!from || !to) return res.status(400).json({ error: 'Dates invalides (format AAAA-MM-JJ).' });
+  if (from > to) return res.status(400).json({ error: 'La date de début est après la date de fin.' });
+  if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
+  const pct = Number(req.query.min_pct == null ? 5 : req.query.min_pct), x = Number(req.query.big_x == null ? 3 : req.query.big_x);
+  if (!(pct >= 0 && pct <= 1000) || !(x >= 1 && x <= 100)) return res.status(400).json({ error: 'Seuils invalides.' });
+  try { res.json(await require('../spend').priceWatch(await getPool(), from, to, pct, x)); }
+  catch (err) { console.error('achats prix error:', err); res.status(500).json({ error: 'Erreur serveur.' }); }
+}
+router.get('/depenses/pace', pace);
+router.get('/depenses/prix', prix);
 
 module.exports = router;
 // Shared with the PC spendings page (routes/depenses.js): same SQL, so both screens always agree.
-module.exports.depenses = depenses;   // also served without login on the office network (server.js, /api/pc/depenses)
+module.exports.depenses = depenses;
+module.exports.depensesData = depensesData;
+module.exports.pace = pace;
+module.exports.prix = prix;
+module.exports.insightsSql = { FAM_OF, FUEL_JOIN, CATS };   // also served without login on the office network (server.js, /api/pc/depenses)
 module.exports.synth = { achatSql, consoSql, fuelSql, categoryOf, famName, CATS, SOURCES, r3 };
