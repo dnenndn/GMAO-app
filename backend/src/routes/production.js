@@ -131,6 +131,12 @@ function req(runner, params) {
 }
 
 async function run(runner, text, params) {
+  // a transaction has one connection: queries started together (Promise.all) must wait for each other
+  if (runner instanceof sql.Transaction) {
+    const p = (runner.__q || Promise.resolve()).then(() => req(runner, params).query(text));
+    runner.__q = p.catch(() => {});
+    return (await p).recordset;
+  }
   return (await req(runner, params).query(text)).recordset;
 }
 
@@ -288,52 +294,49 @@ router.delete('/reports/:id', requireWrite, async (req_, res) => {
 
 // ---- One report: everything the screens need --------------------------------
 
-router.get('/reports/:id', async (req_, res) => {
-  const id = parseId(req_.params.id);
-  if (!id) return res.status(400).json({ error: 'Rapport invalide.' });
-  try {
-    const pool = await getPool();
+// Everything one report screen needs (db = pool, or a transaction for the blank template).
+async function reportPayload(db, id, canWrite) {
     const P = [['r', sql.Int, id]];
-    const head = await run(pool, "select id, convert(varchar(10), date_rapport, 23) as date_rapport, poste from prod_rapport_general where id = @r", P);
-    if (head.length === 0) return res.status(404).json({ error: 'Rapport introuvable.' });
+    const head = await run(db, "select id, convert(varchar(10), date_rapport, 23) as date_rapport, poste from prod_rapport_general where id = @r", P);
+    if (head.length === 0) return null;
 
     const [fabProd, fabHeure, fabHoraire, fabQual, fabTon, fabCf, four, fourEntree, fourSortie, fourChamps,
       prepQual, prepAs, prepGen, fuel, embProd, embCf, anomalies, brique] = await Promise.all([
-      run(pool, `select p.id, p.id_unite, e.designation as unite, p.id_produit, b.designation, p.quantite
+      run(db, `select p.id, p.id_unite, e.designation as unite, p.id_produit, b.designation, p.quantite
                  from prod_rapport_fab_produit p join equipement e on e.id = p.id_unite join prod_type_brique b on b.id = p.id_produit
                  where p.id_rapport = @r order by p.id_unite, p.id`, P),
-      run(pool, 'select id_unite, heure, id_produit from prod_rapport_heure where id_rapport = @r order by id_unite, heure', P),
-      run(pool, `select h.id, h.id_unite, s.designation, h.h1, h.h2, h.h3, h.h4, h.h5, h.h6, h.h7, h.h8
+      run(db, 'select id_unite, heure, id_produit from prod_rapport_heure where id_rapport = @r order by id_unite, heure', P),
+      run(db, `select h.id, h.id_unite, s.designation, h.h1, h.h2, h.h3, h.h4, h.h5, h.h6, h.h7, h.h8
                  from prod_rapport_horaire_fabrication h join prod_saisie s on s.id = h.id_qualite where h.id_rapport = @r order by h.id_unite, h.id`, P),
-      run(pool, `select q.id, q.id_unite, s.designation, q.valeur
+      run(db, `select q.id, q.id_unite, s.designation, q.valeur
                  from prod_rapport_fabrication_qualite q join prod_saisie s on s.id = q.id_qualite where q.id_rapport = @r order by q.id_unite, q.id`, P),
-      run(pool, 'select id_unite, valeur from prod_fab_tonnage where id_rapport = @r', P),
-      run(pool, 'select id_unite, id_cf from prod_rapport_cf_fabrication where id_rapport = @r', P),
-      run(pool, `select distinct x.id_unite, e.designation as unite from prod_rapport_four_entre x join equipement e on e.id = x.id_unite where x.id_rapport = @r`, P),
-      run(pool, `select x.id, x.id_unite, b.designation, x.quantite, x.tonnage
+      run(db, 'select id_unite, valeur from prod_fab_tonnage where id_rapport = @r', P),
+      run(db, 'select id_unite, id_cf from prod_rapport_cf_fabrication where id_rapport = @r', P),
+      run(db, `select distinct x.id_unite, e.designation as unite from prod_rapport_four_entre x join equipement e on e.id = x.id_unite where x.id_rapport = @r`, P),
+      run(db, `select x.id, x.id_unite, b.designation, x.quantite, x.tonnage
                  from prod_rapport_four_entre x join prod_type_brique b on b.id = x.id_produit where x.id_rapport = @r order by x.id_unite, x.id`, P),
-      run(pool, `select x.id, x.id_unite, b.designation, x.quantite, x.tonnage
+      run(db, `select x.id, x.id_unite, b.designation, x.quantite, x.tonnage
                  from prod_rapport_four_sortie x join prod_type_brique b on b.id = x.id_produit where x.id_rapport = @r order by x.id_unite, x.id`, P),
-      run(pool, `select q.id, q.id_unite, s.designation, q.valeur
+      run(db, `select q.id, q.id_unite, s.designation, q.valeur
                  from prod_rapport_four_qualite q join prod_saisie s on s.id = q.id_qualite where q.id_rapport = @r order by q.id_unite, q.id`, P),
-      run(pool, `select q.id, q.id_unite, e.designation as unite, s.designation, q.valeur
+      run(db, `select q.id, q.id_unite, e.designation as unite, s.designation, q.valeur
                  from prod_rapport_prep_qualite q join prod_saisie s on s.id = q.id_qualite join equipement e on e.id = q.id_unite
                  where q.id_rapport = @r order by q.id_unite, q.id`, P),
-      run(pool, `select a.id, a.id_unite, e.designation as unite, s.designation, a.valeur_a, a.valeur_s
+      run(db, `select a.id, a.id_unite, e.designation as unite, s.designation, a.valeur_a, a.valeur_s
                  from prod_rapport_prep_as a join prod_saisie s on s.id = a.id_qualite join equipement e on e.id = a.id_unite
                  where a.id_rapport = @r order by a.id_unite, a.id`, P),
-      run(pool, `select g.id, s.designation, g.valeur
+      run(db, `select g.id, s.designation, g.valeur
                  from prod_rapport_prep_general g join prod_saisie s on s.id = g.id_qualite where g.id_rapport = @r order by g.id`, P),
-      run(pool, 'select type_saisie, quantite from prod_fuel where id_rapport = @r', P),
-      run(pool, `select p.id, p.id_unite, e.designation as unite, b.designation, p.quantite,
+      run(db, 'select type_saisie, quantite from prod_fuel where id_rapport = @r', P),
+      run(db, `select p.id, p.id_unite, e.designation as unite, b.designation, p.quantite,
                         isnull(p.nbr_bobine_feuillard, 0) as nbr_bobine_feuillard, isnull(p.nbr_pallette, 0) as nbr_pallette
                  from prod_rapport_emb_produit p join equipement e on e.id = p.id_unite join prod_type_brique b on b.id = p.id_produit
                  where p.id_rapport = @r order by p.id_unite, p.id`, P),
-      run(pool, 'select id_unite, id_cf from prod_rapport_cf_emballage where id_rapport = @r', P),
-      run(pool, `select a.id, a.id_unite, e.designation as unite, n.anomalie, a.duree
+      run(db, 'select id_unite, id_cf from prod_rapport_cf_emballage where id_rapport = @r', P),
+      run(db, `select a.id, a.id_unite, e.designation as unite, n.anomalie, a.duree
                  from prod_rapport_anomalie a join prod_anomalie n on n.id = a.id_anomalie join equipement e on e.id = a.id_unite
                  where a.id_rapport = @r order by a.id`, P),
-      run(pool, 'select id, designation from prod_type_brique order by id', [])
+      run(db, 'select id, designation from prod_type_brique order by id', [])
     ]);
 
     const by = (rows, key = 'id_unite') => {
@@ -392,15 +395,15 @@ router.get('/reports/:id', async (req_, res) => {
     const unitIds = [...new Set([...fabProd, ...four, ...prepQual, ...prepAs, ...embProd].map((r) => r.id_unite))];
     const catalog = {};
     if (unitIds.length) {
-      const cat = await run(pool, `
+      const cat = await run(db, `
         select e.id_equipement as id_unite, n.id, n.anomalie
         from prod_equipement e join prod_anomalie n on n.unite_production = e.unite_production order by n.anomalie`, []);
       for (const c of cat) (catalog[c.id_unite] = catalog[c.id_unite] || []).push({ id: c.id, anomalie: c.anomalie });
     }
 
-    res.json({
+    return ({
       ...head[0],
-      can_write: can(req_, 'production.write'),
+      can_write: canWrite,
       produits: brique,
       fabrication,
       four: fourUnits,
@@ -410,9 +413,40 @@ router.get('/reports/:id', async (req_, res) => {
       anomalies,
       anomalie_options: catalog
     });
+}
+
+router.get('/reports/:id', async (req_, res) => {
+  const id = parseId(req_.params.id);
+  if (!id) return res.status(400).json({ error: 'Rapport invalide.' });
+  try {
+    const pool = await getPool();
+    const out = await reportPayload(pool, id, can(req_, 'production.write'));
+    if (!out) return res.status(404).json({ error: 'Rapport introuvable.' });
+    res.json(out);
   } catch (err) {
     console.error('production detail error:', err);
     res.status(500).json({ error: 'Server error fetching the report' });
+  }
+});
+
+// GET /template - what a blank report looks like (units, products, measures), so the phone can
+// create and fill a report with no network. The skeleton is built in a transaction that is always rolled back.
+router.get('/template', async (req_, res) => {
+  try {
+    const pool = await getPool();
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    let out;
+    try {
+      const ins = await run(tx, "insert into prod_rapport_general (date_rapport, poste) values (cast('1900-01-01' as date), 'Jour'); select cast(scope_identity() as int) as id", []);
+      await createSkeleton(tx, ins[0].id);
+      out = await reportPayload(tx, ins[0].id, can(req_, 'production.write'));
+    } finally { await rollbackQuietly(tx); }
+    const chefs = await run(pool, 'select id, nom from intervenant where chef_equipe = 1 and deleted = 0 order by nom', []);
+    res.json({ ...out, id: null, date_rapport: null, poste: null, chefs });
+  } catch (err) {
+    console.error('production template error:', err);
+    res.status(500).json({ error: 'Server error building the template' });
   }
 });
 

@@ -588,7 +588,11 @@
   function clearSession() {
     clearApiCache();
     localStorage.removeItem('gmao_session'); localStorage.removeItem('gmao_warm_at');
-    try { idb.clear('reads').catch(() => {}); idb.clear('kv').catch(() => {}); } catch (e) { /* no IndexedDB */ }
+    try {
+      idb.clear('reads').catch(() => {});
+      // production reports kept on the phone and not sent yet survive a logout
+      idb.keys('kv').then((ks) => Promise.all(ks.filter((k) => !String(k).startsWith('rep|')).map((k) => idb.del('kv', k)))).catch(() => {});
+    } catch (e) { /* no IndexedDB */ }
     state.token = null;
     state.user = null;
     state.perms = null;
@@ -786,6 +790,7 @@
       del: (st, k) => run(st, 'readwrite', (o) => o.delete(k)),
       clear: (st) => run(st, 'readwrite', (o) => o.clear()),
       count: (st) => run(st, 'readonly', (o) => o.count()),
+      keys: (st) => run(st, 'readonly', (o) => o.getAllKeys()),
       // oldest entries first, values not loaded into memory twice
       stamps: (st) => new Promise(async (ok, ko) => { try { const db = await open(); const out = []; const c = db.transaction(st, 'readonly').objectStore(st).openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { out.push([cur.key, cur.value && cur.value.at || 0]); cur.continue(); } else ok(out); }; c.onerror = () => ko(c.error); } catch (e) { ko(e); } })
     };
@@ -875,6 +880,125 @@
       return { queued: true };
     }
   }
+
+  // ---- Production reports kept on the phone ---------------------------------------------------------
+  // A report can be created and filled with no network. It is stored on the phone as a copy of the report
+  // (same shape the server sends) plus the list of saves made on it. When the server answers again, the report is
+  // created if needed, then each save is sent in order: the server does the same calculations (tonnage, counters)
+  // as for a save made online.
+  const repKey = (id) => 'rep|' + (state.user ? state.user.id : '') + '|' + id;
+  const tplKey = () => 'prodtpl|' + (state.user ? state.user.id : '');
+  const isLocalRep = (id) => typeof id === 'string' && id[0] === 'L';
+  const repGet = async (id) => { try { return (await idb.get('kv', repKey(id))) || null; } catch (e) { return null; } };
+  const repPut = (doc) => idb.put('kv', repKey(doc.key), doc);
+  const repDel = (id) => idb.del('kv', repKey(id)).catch(() => {});
+  async function repAll() {
+    try { const pre = repKey(''); const ks = (await idb.keys('kv')).filter((k) => String(k).startsWith(pre)); const out = []; for (const k of ks) { const d = await idb.get('kv', k); if (d) out.push(d); } return out; }
+    catch (e) { return []; }
+  }
+  const tplGet = async () => { try { return await idb.get('kv', tplKey()); } catch (e) { return null; } };
+  async function syncProdTemplate() {
+    const t = await api('/production/template', { fresh: true });
+    await idb.put('kv', tplKey(), { at: Date.now(), data: t });
+    return t;
+  }
+  const toNum = (v) => { const n = Number(String(v == null ? '' : v).replace(',', '.')); return Number.isFinite(n) ? n : 0; };
+  const repRel = (path) => String(path).replace(/^\/production\/reports\/[^/]+\/?/, '');
+  const repLabel = (d) => `Rapport de production ${String(d.date).split('-').reverse().join('/')} · ${d.poste}`;
+
+  // Applies a save to the copy of the report held on the phone (what the server would store, minus its calculations).
+  function applyRepOp(d, rel, method, body) {
+    let m;
+    const rows = (arr, lignes, fields) => { for (const l of lignes || []) { const r = (arr || []).find((x) => x.id === l.id); if (r) for (const f of fields) if (f in l) r[f] = toNum(l[f]); } };
+    const unitOf = (list, u) => (list || []).find((x) => x.id_unite === Number(u));
+    if (method === 'POST' && rel === 'anomalies') {
+      const u = [...d.fabrication, ...d.four, ...d.preparation.unites, ...d.emballage].find((x) => x.id_unite === Number(body.id_unite));
+      const opt = ((d.anomalie_options || {})[body.id_unite] || []).find((o) => o.id === Number(body.id_anomalie));
+      d.anomalies.push({ id: body.ref, id_unite: Number(body.id_unite), unite: u ? u.unite : '', anomalie: body.nouvelle || (opt ? opt.anomalie : ''), duree: Number(body.duree), local: true });
+      return;
+    }
+    if (method === 'DELETE' && (m = rel.match(/^anomalies\/(.+)$/))) { d.anomalies = d.anomalies.filter((a) => String(a.id) !== m[1]); return; }
+    if (rel === 'fuel') { const v = (body && body.valeurs) || {}; d.fuel.forEach((f) => { const x = v[f.type]; f.quantite = (x === '' || x == null) ? null : toNum(x); }); return; }
+    if (rel === 'preparation/general') { rows(d.preparation.general, body.lignes, ['valeur']); return; }
+    if ((m = rel.match(/^(fabrication|four|preparation|emballage)\/(\d+)\/(\w+)$/))) {
+      const [, sec, u, part] = m; const L = body.lignes;
+      const unit = sec === 'fabrication' ? unitOf(d.fabrication, u) : sec === 'four' ? unitOf(d.four, u) : sec === 'preparation' ? unitOf(d.preparation.unites, u) : unitOf(d.emballage, u);
+      if (!unit) return;
+      if (part === 'cf') unit.id_cf = Number(body.id_cf);
+      else if (part === 'qualite') rows(unit.qualite, L, ['valeur']);
+      else if (part === 'champs') rows(unit.champs, L, ['valeur']);
+      else if (part === 'as') rows(unit.as, L, ['valeur_a', 'valeur_s']);
+      else if (part === 'entree' || part === 'sortie') rows(unit[part], L, ['quantite']);
+      else if (part === 'horaire') { for (const l of L || []) { const r = unit.horaire.find((x) => x.id === l.id); if (r && Array.isArray(l.h)) l.h.forEach((v, k) => { r['h' + (k + 1)] = toNum(v); }); } }
+      else if (part === 'produits' && sec === 'emballage') rows(unit.produits, L, ['quantite', 'nbr_bobine_feuillard', 'nbr_pallette']);
+      else if (part === 'produits' && sec === 'fabrication') { rows(unit.produits, L, ['quantite']); if (Array.isArray(body.heures)) unit.heures = body.heures.map(Number); }
+    }
+  }
+
+  // Records a save on the phone. `base` (the report as shown) is stored the first time.
+  async function repLocalOp(req) {
+    const P = prodState(); const method = (req.method || 'PUT').toUpperCase(); const rel = repRel(req.path);
+    let doc = await repGet(P.id);
+    if (!doc) doc = { key: P.id, id: P.id, local: false, user: state.user.id, date: P.data.date_rapport, poste: P.data.poste, data: JSON.parse(JSON.stringify(P.data)), ops: [], at: Date.now() };
+    let body = req.body;
+    if (method === 'POST' && rel === 'anomalies') body = { ...body, ref: 'n' + uuid() };
+    if (method === 'DELETE' && /^anomalies\/n/.test(rel)) {            // an anomaly added on the phone and not sent: just forget it
+      doc.ops = doc.ops.filter((o) => !(o.method === 'POST' && o.body.ref === rel.split('/')[1]));
+    } else {
+      if (method !== 'POST') doc.ops = doc.ops.filter((o) => !(o.method === method && o.rel === rel));
+      doc.ops.push({ method, rel, body });
+    }
+    applyRepOp(doc.data, rel, method, body);
+    await repPut(doc);
+    P.data = doc.data; P.draft = true;
+    const q = queueAll();
+    if (q.some((x) => x.kind === 'report' && x.rkey === doc.key && x.user === state.user.id)) queueSave(q.map((x) => (x.kind === 'report' && x.rkey === doc.key ? { ...x, error: undefined } : x)));
+    else enqueue({ kind: 'report', rkey: doc.key, path: '(rapport)', label: repLabel(doc) });
+    updateNetBar();
+    return { local: true };
+  }
+
+  // Sends one report held on the phone. Returns 'busy' when the person is looking at it (it is sent when they leave it).
+  let repSentId = null;
+  async function syncReportDoc(key, force) {
+    repSentId = null;
+    const P = state.prod;
+    if (!force && P && P.id === key && state.tab === 'rapports' && P.view !== 'list') return 'busy';
+    const doc = await repGet(key); if (!doc) return 'gone';
+    let id = doc.id;
+    if (!id) {
+      try { id = (await api('/production/reports', { method: 'POST', body: { date: doc.date, poste: doc.poste } })).id; }
+      catch (e) {
+        if (e.network || e.auth || !/déjà ajouté/.test(e.message)) throw e;
+        const l = await api(`/production/reports?from=${doc.date}&to=${doc.date}`, { fresh: true });
+        const f = (l.reports || []).find((x) => x.date_rapport === doc.date && x.poste === doc.poste); if (!f) throw e; id = f.id;
+      }
+      doc.id = id; await repPut(doc);
+    }
+    let maps = null;
+    if (doc.local && doc.ops.length) {
+      // the blank report held on the phone has its own line numbers: pair its lines with the ones the server created
+      const S = await api('/production/reports/' + id, { fresh: true }); const L = doc.data; maps = {};
+      const pair = (rel, la, sa) => {
+        if (!la || !sa || la.length !== sa.length) throw new Error('Le modèle de rapport a changé sur le serveur : ouvrez le rapport en ligne et ressaisissez-le.');
+        const mp = new Map(); la.forEach((x, i) => { if (String(x.designation) !== String(sa[i].designation)) throw new Error('Le modèle de rapport a changé sur le serveur : ouvrez le rapport en ligne et ressaisissez-le.'); mp.set(x.id, sa[i].id); }); maps[rel] = mp;
+      };
+      for (const [sec, key2, parts] of [['fabrication', 'fabrication', ['produits', 'horaire', 'qualite']], ['four', 'four', ['entree', 'sortie', 'champs']], ['preparation', 'preparation', ['qualite', 'as']], ['emballage', 'emballage', ['produits']]]) {
+        const lu = sec === 'preparation' ? L.preparation.unites : L[key2]; const su = sec === 'preparation' ? S.preparation.unites : S[key2];
+        for (const u of lu) { const t = su.find((x) => x.id_unite === u.id_unite); if (!t) throw new Error('Le modèle de rapport a changé sur le serveur : ouvrez le rapport en ligne et ressaisissez-le.'); for (const part of parts) pair(`${sec}/${u.id_unite}/${part}`, u[part], t[part]); }
+      }
+      pair('preparation/general', L.preparation.general, S.preparation.general);
+    }
+    while (doc.ops.length) {
+      const op = doc.ops[0]; let body = op.body;
+      if (op.method === 'POST' && op.rel === 'anomalies') { const { ref, ...rest } = body; body = rest; }
+      if (maps && body && Array.isArray(body.lignes)) { const mp = maps[op.rel]; body = { ...body, lignes: body.lignes.map((l) => ({ ...l, id: mp && mp.has(l.id) ? mp.get(l.id) : l.id })) }; }
+      await api(`/production/reports/${id}/${op.rel}`, { method: op.method, body });
+      doc.ops.shift(); await repPut(doc);
+    }
+    await repDel(key); repSentId = id;
+    return 'sent';
+  }
   let syncing = false;
   async function syncQueue() {
     if (syncing || !state.token || !state.user) return;
@@ -882,6 +1006,11 @@
     try {
       for (const it of queueFor().filter((x) => !x.error)) {
         try {
+          if (it.kind === 'report') {
+            const r = await syncReportDoc(it.rkey);
+            if (r === 'busy') continue;
+            queueSave(queueAll().filter((x) => x.id !== it.id)); if (r === 'sent') { showToast(`✓ ${it.label} envoyé`); if (state.tab === 'rapports' && state.prod && state.prod.view === 'list') renderRapportList(); } continue;
+          }
           const out = await api(it.path, { method: 'POST', body: it.body });
           if (it.kind === 'di' && out.id) for (const p of it.photos || []) { try { await uploadDiPhoto(out.id, dataUrlToBlob(p)); } catch (e) { /* photo lost, DI is created */ } }
           queueSave(queueAll().filter((x) => x.id !== it.id));
@@ -916,7 +1045,7 @@
       const q = queueFor();
       sheet.innerHTML = `<h2 style="margin-top:0">Envois en attente</h2>` + (q.map((x) => `<div class="line-item" style="align-items:flex-start"><div class="line-name">${escapeHtml(x.label)}<br><span class="muted">${new Date(x.at).toLocaleString('fr-FR')}</span>${x.error ? `<br><span class="error">${escapeHtml(x.error)}</span>` : ''}</div><button class="ghost" data-del="${x.id}" style="padding:4px 10px">${x.error ? 'Supprimer' : 'Annuler'}</button></div>`).join('') || '<div class="empty">Rien en attente</div>')
         + '<button class="primary" id="q-retry" style="width:100%;margin-top:12px">Envoyer maintenant</button><button class="ghost" id="q-close" style="width:100%;margin-top:8px">Fermer</button>';
-      sheet.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => { if (!confirm('Supprimer cet envoi du téléphone ?')) return; queueSave(queueAll().filter((x) => x.id !== b.dataset.del)); updateNetBar(); draw(); }; });
+      sheet.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => { if (!confirm('Supprimer cet envoi du téléphone ?')) return; const gone = queueAll().find((x) => x.id === b.dataset.del); if (gone && gone.kind === 'report') repDel(gone.rkey); queueSave(queueAll().filter((x) => x.id !== b.dataset.del)); updateNetBar(); draw(); }; });
       sheet.querySelector('#q-close').onclick = close;
       sheet.querySelector('#q-retry').onclick = async () => { queueSave(queueAll().map((x) => (x.user === state.user.id ? { ...x, error: undefined } : x))); await syncQueue(); draw(); };
     };
@@ -925,10 +1054,15 @@
   // What the phone prepares so it can be used with no network. Only screens the person has the right to use.
   const WARM = [['da.create', '/da/options'], ['da.create', '/da/mine'], ['di.create', '/maintenance/options'], ['maintenance.view', '/maintenance/di'], ['maintenance.view', '/maintenance/ot'],
     ['bsm.create', '/reference-data/familles'], ['bsm.create', '/reference-data/magasins'], ['bsm.create', '/reference-data/intervenants'], ['brm.create', '/reference-data/return-reasons'],
-    ['stock.view', '/movements/mine'], ['feuillard.write', '/feuillard/refs'], ['feuillard.production', '/feuillard/refs'], ['feuillard.stats', '/feuillard/stock'], ['outillage.use', '/outillage'], ['outillage.use', '/outillage/options']];
+    ['stock.view', '/movements/mine'], ['feuillard.write', '/feuillard/refs'], ['feuillard.production', '/feuillard/refs'], ['feuillard.stats', '/feuillard/stock'], ['outillage.use', '/outillage'], ['outillage.use', '/outillage/options'], ['production.view', '/production/reports'], ['production.view', '/production/chefs']];
   async function warmOffline() {
     const seen = new Set();
     for (const [right, path] of WARM) { if (!can(right) || seen.has(path)) continue; seen.add(path); try { await api(path, { fresh: true }); } catch (e) { if (e.network || e.auth) return false; } }
+    if (can('production.view')) {
+      // blank report (to start one with no network) and the latest reports (to complete them with no network)
+      try { if (can('production.write')) await syncProdTemplate(); const l = await api('/production/reports', { fresh: true }); for (const r of (l.reports || []).slice(0, 3)) await api('/production/reports/' + r.id, { fresh: true }); }
+      catch (e) { if (e.network || e.auth) return false; }
+    }
     return true;
   }
   async function prepareOffline(force) {
@@ -943,8 +1077,8 @@
       const info = await catalogInfo(); const q = queueFor(); const pend = q.filter((x) => !x.error).length, bad = q.length - pend;
       const when = (t) => new Date(t).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
       const yes = ['Créer une sortie de stock (BSM), un retour (BRM), une demande d\'achat, une demande d\'intervention avec photos', 'Ajouter une note ou une demande de clôture sur un OT', 'Enregistrer une réception de commande ou d\'OF, un contrôle de cuve',
-        'Feuillard : entrées, sorties, retours, production, mesures de bobines', 'Outillage : sortie et retour d\'un outil', 'Chercher un article et revoir les écrans déjà ouverts (dernières données connues)'];
-      const no = ['Validations (BSM, BRM, DA), gestion des utilisateurs et des droits', 'Modifier ou supprimer une saisie déjà enregistrée, rapports de production du jour', 'Rapport PDF, photos du serveur, stock en temps réel'];
+        'Feuillard : entrées, sorties, retours, production, mesures de bobines', 'Outillage : sortie et retour d\'un outil', 'Rapports de production : créer un rapport et remplir les 5 sections (tonnages calculés à l\'envoi)', 'Chercher un article et revoir les écrans déjà ouverts (dernières données connues)'];
+      const no = ['Validations (BSM, BRM, DA), gestion des utilisateurs et des droits', 'Modifier ou supprimer une saisie déjà enregistrée, supprimer un rapport de production envoyé', 'Rapport PDF, photos du serveur, stock en temps réel'];
       sheet.innerHTML = `<h2 style="margin-top:0">📴 Mode hors ligne</h2>
         <div class="muted">${state.offline ? 'Serveur injoignable en ce moment : vos saisies sont gardées sur le téléphone.' : 'Vous êtes connecté. Hors réseau, l\'application continue avec les données ci-dessous.'}</div>
         <h3 style="margin:10px 0 4px">Possible sans réseau</h3><ul style="margin:0;padding-left:18px">${yes.map((x) => `<li>${x}</li>`).join('')}</ul>
@@ -3309,10 +3443,17 @@
     const main = document.getElementById('main');
     setBack(null);
     main.innerHTML = '<div class="card"><div class="empty">Chargement…</div></div>';
+    syncQueue();                                  // reports kept on the phone are sent once the person leaves them
     let res;
     try { res = await api('/production/reports'); }
-    catch (e) { main.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; return; }
+    catch (e) {
+      if (!e.network) { main.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; return; }
+      res = { reports: [], can_write: can('production.write') };      // no network and nothing saved yet: new reports can still be started
+    }
     if (state.tab !== 'rapports' || P.view !== 'list') return;
+    const drafts = (await repAll()).filter((x) => x.local && !x.id);
+    P.known = res.reports;
+    res = { ...res, reports: [...drafts.map((x) => ({ id: x.key, date_rapport: x.date, poste: x.poste, draft: true })), ...res.reports] };
     const today = isoDate();
     if (!P.date) P.date = today;
     main.innerHTML = `
@@ -3329,15 +3470,19 @@
         <h2>Rapports récents</h2>
         <div id="rp-list">${res.reports.length === 0 ? '<div class="empty">Aucun rapport</div>' : res.reports.map((r) => `
           <div class="article-row" data-rp="${r.id}" style="cursor:pointer">
-            <div><div class="name">${frDate(r.date_rapport)} · ${escapeHtml(r.poste)}</div><div class="code">Rapport n° ${r.id}</div></div>
+            <div><div class="name">${frDate(r.date_rapport)} · ${escapeHtml(r.poste)}</div><div class="code">${r.draft ? '📴 Sur le téléphone, pas encore envoyé' : 'Rapport n° ' + r.id}</div></div>
             ${res.can_write ? `<button type="button" class="ghost" data-del="${r.id}" title="Supprimer ce rapport">✕</button>` : '<span class="muted">›</span>'}
           </div>`).join('')}</div>
       </div>`;
     main.querySelectorAll('[data-rp]').forEach((row) => {
-      row.onclick = (e) => { if (e.target.closest('[data-del]')) return; openReport(Number(row.dataset.rp)); };
+      row.onclick = (e) => { if (e.target.closest('[data-del]')) return; openReport(/^L/.test(row.dataset.rp) ? row.dataset.rp : Number(row.dataset.rp)); };
     });
     main.querySelectorAll('[data-del]').forEach((b) => {
       b.onclick = async () => {
+        if (/^L/.test(b.dataset.del)) {
+          if (!confirm('Supprimer ce rapport gardé sur le téléphone (jamais envoyé) ?')) return;
+          await repDel(b.dataset.del); queueSave(queueAll().filter((x) => !(x.kind === 'report' && x.rkey === b.dataset.del))); updateNetBar(); renderRapportList(); return;
+        }
         if (!confirm('Supprimer ce rapport ? Le tonnage de fabrication sera retiré des compteurs.')) return;
         try { await api('/production/reports/' + b.dataset.del, { method: 'DELETE' }); showToast('Rapport supprimé'); renderRapportList(); }
         catch (e) { showToast(e.message, true); }
@@ -3354,7 +3499,14 @@
         if (!P.poste) { err.textContent = 'Choisissez le poste.'; return; }
         create.disabled = true;
         try {
-          const r = await api('/production/reports', { method: 'POST', body: { date: P.date, poste: P.poste } });
+          let r;
+          try { r = await api('/production/reports', { method: 'POST', body: { date: P.date, poste: P.poste } }); }
+          catch (e) {
+            if (!e.network) throw e;
+            r = { id: await createLocalReport(P.date, P.poste) };      // no network: the report is started on the phone
+            showToast('📴 Rapport créé sur le téléphone : il sera envoyé au retour du réseau');
+            P.poste = ''; openReport(r.id); return;
+          }
           showToast('✓ Rapport créé');
           P.poste = '';
           openReport(r.id);
@@ -3376,7 +3528,53 @@
 
   async function reloadReport() {
     const P = prodState();
+    const doc = await repGet(P.id);
+    P.draft = !!(doc && (doc.local || doc.ops.length));
+    if (isLocalRep(P.id)) { if (!doc) throw new Error('Rapport introuvable sur ce téléphone.'); P.data = doc.data; return; }
+    if (doc && doc.ops.length) { P.data = doc.data; return; }     // saves not sent yet: show them, not the older copy of the server
     P.data = await api('/production/reports/' + P.id, { fresh: true });
+  }
+
+  async function createLocalReport(date, poste) {
+    if (date > isoDate()) throw new Error('La date du rapport ne peut pas être dans le futur.');
+    const tpl = await tplGet();
+    if (!tpl) throw new Error("Pas de réseau et le modèle de rapport n'est pas encore sur le téléphone : ouvrez Production une fois avec du réseau.");
+    const known = [...((prodState().known) || []), ...(await repAll()).filter((x) => x.local).map((x) => ({ date_rapport: x.date, poste: x.poste }))];
+    if (known.some((x) => x.date_rapport === date && x.poste === poste)) throw new Error('Rapport déjà ajouté pour cette date et ce poste.');
+    const key = 'L' + uuid();
+    const data = JSON.parse(JSON.stringify(tpl.data)); delete data.chefs;
+    Object.assign(data, { id: key, date_rapport: date, poste, can_write: true });
+    const doc = { key, id: null, local: true, user: state.user.id, date, poste, data, ops: [], at: Date.now() };
+    await repPut(doc);
+    enqueue({ kind: 'report', rkey: key, path: '(rapport)', label: repLabel(doc) });
+    updateNetBar();
+    return key;
+  }
+
+  // Saves made on a report: sent now, or kept on the phone when there is no network (or when earlier saves are still waiting).
+  let repTryAt = 0;
+  async function saveRepReq(req) {
+    const P = prodState(); const method = (req.method || 'PUT').toUpperCase();
+    const doc = await repGet(P.id);
+    const pending = isLocalRep(P.id) || (doc && doc.ops.length);
+    if (!pending) {
+      try { return await api(req.path, { method, body: req.body }); }
+      catch (e) { if (!e.network) throw e; }
+    }
+    const r = await repLocalOp({ ...req, method });
+    if (!state.offline || Date.now() - repTryAt > 4000) {
+      repTryAt = Date.now();
+      // the network may be back while the report is open: send everything now, in order, and show what the server holds
+      try {
+        const key = P.id;
+        if ((await syncReportDoc(key, true)) === 'sent') {
+          queueSave(queueAll().filter((x) => !(x.kind === 'report' && x.rkey === key))); updateNetBar();
+          if (repSentId) P.id = repSentId;
+          P.draft = false; return {};
+        }
+      } catch (e) { if (!e.network && !e.auth) { queueSave(queueAll().map((x) => (x.kind === 'report' && x.rkey === P.id ? { ...x, error: e.message } : x))); updateNetBar(); throw e; } }
+    }
+    return r;
   }
 
   function renderRapportHome() {
@@ -3386,7 +3584,7 @@
     main.innerHTML = `
       <div class="card">
         <h2>Rapport du ${frDate(d.date_rapport)} · ${escapeHtml(d.poste)}</h2>
-        ${d.can_write ? '<div class="muted">Touchez une section pour la remplir.</div>' : '<div class="muted">Lecture seule.</div>'}
+        ${d.can_write ? '<div class="muted">Touchez une section pour la remplir.</div>' : '<div class="muted">Lecture seule.</div>'}${draftNote()}
       </div>
       <div class="big-menu">${PROD_SECTIONS.map(([k, icon, label, sub]) => bigButton(k, icon, label, sub)).join('')}</div>`;
     main.querySelectorAll('.big-btn').forEach((b) => {
@@ -3394,6 +3592,7 @@
     });
   }
 
+  const draftNote = () => (prodState().draft ? '<div class="muted" style="margin-top:6px">📴 Rapport gardé sur le téléphone : envoyé automatiquement au retour du réseau. Les tonnages sont calculés à l\'envoi.</div>' : '');
   // -- helpers shared by the section screens
   const pIn = (attrs, v, ro) => `<input class="pf" type="text" inputmode="decimal" autocomplete="off" ${attrs} value="${v === null || v === undefined ? '' : escapeHtml(String(Math.round(Number(v) * 10000) / 10000))}" ${ro ? 'disabled' : ''} />`;
   const pRow = (name, inner) => `<div class="line-item"><div class="line-name">${escapeHtml(name)}</div>${inner}</div>`;
@@ -3440,9 +3639,9 @@
         try { req = saves[i](el); } catch (e) { err.textContent = e.message; return; }
         btn.disabled = true;
         try {
-          const r = await api(req.path, { method: req.method || 'PUT', body: req.body });
-          await reloadReport();
-          showToast(req.toast ? req.toast(r) : '✓ Enregistré');
+          const r = await saveRepReq(req);
+          if (!r.local) await reloadReport();
+          showToast(r.local ? '📴 Enregistré sur le téléphone, envoi au retour du réseau' : (req.toast ? req.toast(r) : '✓ Enregistré'));
           await rerenderKeepOpen();
         } catch (e) { err.textContent = e.message; btn.disabled = false; }
       };
@@ -3480,7 +3679,7 @@
     root.querySelectorAll('details.anomalies').forEach((el) => {
       const unit = Number(el.dataset.unit);
       const err = el.querySelector('.error');
-      const refresh = async (msg) => { await reloadReport(); showToast(msg); await rerenderKeepOpen(); };
+      const refresh = async (msg, r) => { if (!r || !r.local) await reloadReport(); showToast(r && r.local ? '📴 Enregistré sur le téléphone, envoi au retour du réseau' : msg); await rerenderKeepOpen(); };
       const add = el.querySelector('.an-add');
       const sel = el.querySelector('.an-sel'); const nw = el.querySelector('.an-new');
       if (sel) { const sync = () => { nw.style.display = sel.value === 'new' ? 'block' : 'none'; }; sel.onchange = sync; sync(); }
@@ -3493,14 +3692,14 @@
         if (!Number.isInteger(duree) || duree <= 0) { err.textContent = 'Durée : nombre entier de minutes supérieur à 0.'; return; }
         add.disabled = true;
         try {
-          await api(`/production/reports/${P.id}/anomalies`, { method: 'POST', body: isNew ? { id_unite: unit, nouvelle: nom, duree } : { id_unite: unit, id_anomalie: Number(sel.value), duree } });
-          await refresh(isNew ? '✓ Nouvelle anomalie créée et ajoutée' : '✓ Anomalie ajoutée');
+          const r = await saveRepReq({ method: 'POST', path: `/production/reports/${P.id}/anomalies`, body: isNew ? { id_unite: unit, nouvelle: nom, duree } : { id_unite: unit, id_anomalie: Number(sel.value), duree } });
+          await refresh(isNew ? '✓ Nouvelle anomalie créée et ajoutée' : '✓ Anomalie ajoutée', r);
         } catch (e) { err.textContent = e.message; add.disabled = false; }
       };
       el.querySelectorAll('[data-adel]').forEach((b) => {
         b.onclick = async () => {
           if (!confirm('Supprimer cette anomalie ?')) return;
-          try { await api(`/production/reports/${P.id}/anomalies/${b.dataset.adel}`, { method: 'DELETE' }); await refresh('Anomalie supprimée'); }
+          try { const r = await saveRepReq({ method: 'DELETE', path: `/production/reports/${P.id}/anomalies/${b.dataset.adel}` }); await refresh('Anomalie supprimée', r); }
           catch (e) { err.textContent = e.message; }
         };
       });
@@ -3522,7 +3721,7 @@
     setBack('Rapport', () => { P.view = 'report'; P.section = null; renderRapports(); });
     const ro = !d.can_write;
     const base = `/production/reports/${P.id}`;
-    const head = `<div class="card"><h2>${meta[1]} ${meta[2]} · ${frDate(d.date_rapport)} · ${escapeHtml(d.poste)}</h2>${ro ? '<div class="muted">Lecture seule.</div>' : ''}</div>`;
+    const head = `<div class="card"><h2>${meta[1]} ${meta[2]} · ${frDate(d.date_rapport)} · ${escapeHtml(d.poste)}</h2>${ro ? '<div class="muted">Lecture seule.</div>' : ''}${draftNote()}</div>`;
 
     if (sec === 'fuel') {
       main.innerHTML = head + block('Consommations de fuel', d.fuel.map((f) => pRow(`Qt Fuel ${f.label}`, pIn(`data-fuel="${f.type}"`, f.quantite, ro))).join(''), 'open', !ro, 'Laissez vide un champ non renseigné.');
@@ -3540,7 +3739,8 @@
     if (sec === 'preparation') units = d.preparation.unites;
     if (sec === 'emballage') units = d.emballage;
     if ((sec === 'fabrication' || sec === 'emballage') && !ro) {
-      try { chefs = await api('/production/chefs'); } catch (e) { chefs = []; }
+      try { chefs = isLocalRep(P.id) ? ((await tplGet()) || { data: {} }).data.chefs || [] : await api('/production/chefs'); }
+      catch (e) { chefs = ((await tplGet()) || { data: {} }).data.chefs || []; }
       if (P.view !== 'section' || P.section !== sec) return;
     }
     const { unit, html } = unitPicker(sec, units);

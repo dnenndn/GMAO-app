@@ -191,11 +191,20 @@ can search articles and prepare documents with no network. The stock shown is th
 **Writing.** These actions are kept on the phone when the server cannot be reached and sent automatically, in order, when
 it answers again (every request carries a `client_ref`, so a document is never created twice - `sql/09_client_ref.sql`):
 BSM, BRM, DA, DI (with photos), note or closing request on an OT, goods receipt, workshop (OF) receipt, tank check,
-and the Feuillard entries / issues / returns / supplier returns / production / coil measurements, and tool check-out / return (Outillage). If the server refuses the request
+and the Feuillard entries / issues / returns / supplier returns / production / coil measurements, tool check-out / return (Outillage), and **production reports** (see below). If the server refuses the request
 when it is finally sent (for example not enough stock any more) it stays in the queue with the reason (tap the bar).
 
 **Needs the network:** assigning people to an OT's slots (it checks the other OTs), approvals (BSM, BRM, DA), users and rights, editing or deleting something already saved, the daily
-production report, PDF reports, server photos, live stock. Home > "Mode hors ligne" lists this and updates the data on demand.
+PDF reports, server photos, live stock, deleting a report already sent. Home > "Mode hors ligne" lists this and updates the data on demand.
+
+**Production reports offline.** The phone downloads a blank report (`GET /api/production/template`: units, products, measures, chefs, built
+by the server in a transaction that is always rolled back) and the 3 latest reports. With no network you can create a report (date + poste;
+a report already known for that date and poste is refused), fill the 5 sections, add stoppages (anomalies) and choose chefs. The report stays on the
+phone ("Sur le téléphone, pas encore envoyé"); several saves of the same block count as one. When the network is back (or as soon as you leave the report), the app creates
+the report, pairs its lines with the ones the server created, and sends each save in order through the normal routes, so tonnage and counters are
+calculated by the server exactly as for an online save (tonnages show as "calculés à l'envoi" meanwhile). If the server refuses a value, the report stays in the
+waiting list with the reason; correct it in the report and it is sent again. If someone else already created the same date + poste report, your values are
+applied to it. A report waiting to be sent survives a logout.
 
 ## Know when the backend is down (external monitor)
 
