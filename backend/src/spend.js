@@ -30,7 +30,9 @@ async function pace(pool, now = new Date(), source = 'livraisons') {
   const row = (d, k) => d.rows.find((x) => x.key === `${k}:achat`);
   const scopes = [scope('total', 'TOTAL ACHATS', wide.totaux[0], same.totaux[0])];
   for (const [k, label] of A().insightsSql.CATS) scopes.push(scope(k, label, row(wide, k), row(same, k)));
+  const crow = (d, k) => d.rows.find((x) => x.key === k);
   const out = { month: `${y}-${String(m + 1).padStart(2, '0')}`, month_name: MONTHS_FR[m], prev_month_name: MONTHS_FR[pm.getUTCMonth()], day, days_in_month: dim, source, scopes };
+  out.conso = [scope('conso_total', 'TOTAL CONSOMMATION', wide.totaux[1], same.totaux[1]), scope('gasoil_conso', 'Consommation gasoil', crow(wide, 'gasoil:conso'), crow(same, 'gasoil:conso'))];
   out.alerts = buildAlerts(out);
   return out;
 }
@@ -43,7 +45,7 @@ async function priceWatch(pool, from, to, minPct = 5, bigX = 3) {
   const net = '(la.prix_ht * (1 - isnull(la.remise, 0) / 100.0))';
   const rq = () => pool.request().input('d1', sql.Date, from).input('d2', sql.Date, to).input('pct', sql.Float, minPct).input('k', sql.Float, bigX);
   const [up, big] = await Promise.all([rq().query(`
-    select top 300 la.id_article, a.code_article, a.designation, f.designation as famille, fo.nom as fournisseur, bl.date_reel, la.qt, ${net} as prix, pv.prix as prev_prix, pv.date_reel as prev_date, isnull(a.tva, 0) as tva
+    select top 300 la.id, la.id_article, a.code_article, a.designation, f.designation as famille, fo.nom as fournisseur, bl.date_reel, la.qt, ${net} as prix, pv.prix as prev_prix, pv.date_reel as prev_date, isnull(a.tva, 0) as tva
     from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id inner join article a on a.id = la.id_article ${FAM_OF} ${sup}
     outer apply (select top 1 l2.prix_ht * (1 - isnull(l2.remise, 0) / 100.0) as prix, b2.date_reel from livraison_article l2 inner join bon_livraison b2 on b2.id = l2.id_livraison
                  where l2.id_article = la.id_article and l2.prix_ht > 0 and (b2.date_reel < bl.date_reel or (b2.date_reel = bl.date_reel and l2.id < la.id)) order by b2.date_reel desc, l2.id desc) pv
@@ -54,14 +56,14 @@ async function priceWatch(pool, from, to, minPct = 5, bigX = 3) {
                from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id inner join article a on a.id = la.id_article ${FAM_OF} ${sup}
                where bl.date_reel between dateadd(day, -365, @d1) and @d2 and la.qt > 0 and la.prix_ht > 0),
          B as (select fid, avg(tot) as moy from L where date_reel < @d1 group by fid having count(*) >= 5)
-    select top 100 L.code_article, L.designation, L.famille, L.fournisseur, L.date_reel, L.qt, L.tot, L.tva, B.moy
+    select top 100 L.id, L.code_article, L.designation, L.famille, L.fournisseur, L.date_reel, L.qt, L.tot, L.tva, B.moy
     from L inner join B on B.fid = L.fid or (B.fid is null and L.fid is null) where L.date_reel >= @d1 and L.tot >= @k * B.moy order by L.tot / B.moy desc`)]);
   const d = (x) => (x ? iso(new Date(x)) : null);
   return {
     from: iso(from), to: iso(to), min_pct: minPct, big_x: bigX,
-    rises: up.recordset.map((x) => ({ code: x.code_article, article: x.designation, famille: x.famille || '(Sans famille)', fournisseur: x.fournisseur || '', date: d(x.date_reel), prev_date: d(x.prev_date), qte: r3(x.qt),
+    rises: up.recordset.map((x) => ({ id: x.id, code: x.code_article, article: x.designation, famille: x.famille || '(Sans famille)', fournisseur: x.fournisseur || '', date: d(x.date_reel), prev_date: d(x.prev_date), qte: r3(x.qt),
       prix: r3(x.prix), prev_prix: r3(x.prev_prix), pct: r3((x.prix / x.prev_prix - 1) * 100), extra_ht: r3((x.prix - x.prev_prix) * x.qt), extra_ttc: r3((x.prix - x.prev_prix) * x.qt * (1 + x.tva / 100)) })),
-    big: big.recordset.map((x) => ({ code: x.code_article, article: x.designation, famille: x.famille || '(Sans famille)', fournisseur: x.fournisseur || '', date: d(x.date_reel), qte: r3(x.qt),
+    big: big.recordset.map((x) => ({ id: x.id, code: x.code_article, article: x.designation, famille: x.famille || '(Sans famille)', fournisseur: x.fournisseur || '', date: d(x.date_reel), qte: r3(x.qt),
       ht: r3(x.tot), ttc: r3(x.tot * (1 + x.tva / 100)), usual_ht: r3(x.moy), times: r3(x.tot / x.moy) })),
   };
 }

@@ -431,6 +431,11 @@ async function prix(req, res) {
   try { res.json(await require('../spend').priceWatch(await getPool(), from, to, pct, x)); }
   catch (err) { console.error('achats prix error:', err); res.status(500).json({ error: 'Erreur serveur.' }); }
 }
+async function alertsRoute(req, res) {
+  try { res.json(await require('../spendAlerts').allAlerts(await getPool(), new Date())); }
+  catch (err) { console.error('achats alerts error:', err); res.status(500).json({ error: 'Erreur serveur.' }); }
+}
+router.get('/depenses/alerts', alertsRoute);
 router.get('/depenses/pace', pace);
 router.get('/depenses/prix', prix);
 
@@ -439,6 +444,7 @@ module.exports = router;
 module.exports.depenses = depenses;
 module.exports.depensesData = depensesData;
 module.exports.pace = pace;
+module.exports.alerts = alertsRoute;
 module.exports.prix = prix;
 module.exports.insightsSql = { FAM_OF, FUEL_JOIN, CATS };   // also served without login on the office network (server.js, /api/pc/depenses)
 module.exports.synth = { achatSql, consoSql, fuelSql, categoryOf, famName, CATS, SOURCES, r3 };
