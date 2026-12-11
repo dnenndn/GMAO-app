@@ -24,6 +24,8 @@ const fr = (x) => Math.round(Number(x || 0)).toLocaleString('fr-FR');
 const dfr = (d) => iso(new Date(d)).split('-').reverse().join('/');
 const addDays = (d, n) => new Date(d.getTime() + n * 86400000);
 const weekKey = (d) => { const t = new Date(d); t.setUTCHours(0, 0, 0, 0); t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7)); const y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1)); return `${t.getUTCFullYear()}-W${String(Math.ceil(((t - y0) / 86400000 + 1) / 7)).padStart(2, '0')}`; };
+// which tab of the page an alert belongs to (shown as a tag in the bell): D = Dépenses, E/S = Entrées / sorties, G = Gaz
+const SRC = { budget: 'D', price: 'D', big: 'D', ytd: 'D', supplier: 'D', fuel: 'D', unbilled: 'E/S', late: 'E/S', unused: 'E/S', stock: 'E/S', gaz: 'G' };
 const al = (cat, key, severity, title, body) => ({ cat, key, severity, title, body });
 
 // 1 + 2: same article bought dearer than last time, and deliveries far above the usual size (last N days)
@@ -148,15 +150,17 @@ async function supplierShare(pool, now, p) {
 }
 
 async function allAlerts(pool, now = new Date()) {
-  const p = await spend.pace(pool, now, 'livraisons');
-  const checks = [['budget', async () => p.alerts], ['price', () => priceAndBig(pool, now)], ['ytd', () => yearToDate(pool, now)], ['unbilled', () => unbilled(pool, now)], ['late', () => lateOrders(pool, now)],
-    ['fuel', () => fuel(pool, now, p)], ['unused', () => unused(pool, now)], ['stock', async () => buildUp(p)], ['supplier', () => supplierShare(pool, now, p)]];
-  const done = await Promise.allSettled(checks.map(([, f]) => f()));
+  let pErr = null; const p = await spend.pace(pool, now, 'livraisons').catch((e) => { pErr = e; return null; });   // the gas check needs no database
+  const needP = (f) => async () => { if (!p) throw pErr; return f(); };
+  const checks = [['budget', needP(() => p.alerts)], ['price', () => priceAndBig(pool, now)], ['ytd', () => yearToDate(pool, now)], ['unbilled', () => unbilled(pool, now)], ['late', () => lateOrders(pool, now)],
+    ['fuel', needP(() => fuel(pool, now, p))], ['unused', () => unused(pool, now)], ['stock', needP(() => buildUp(p))], ['supplier', needP(() => supplierShare(pool, now, p))], ['gaz', () => require('./gaz').alerts(new Date())]];
+  const done = await Promise.allSettled(checks.map(([, f]) => Promise.resolve().then(f)));
   const alerts = []; const failed = [];
-  done.forEach((r, i) => { if (r.status === 'fulfilled') alerts.push(...r.value.map((x) => ({ cat: checks[i][0], ...x }))); else { failed.push(checks[i][0]); console.error(`alerts ${checks[i][0]} check failed:`, r.reason && r.reason.message); } });
+  done.forEach((r, i) => { if (r.status === 'fulfilled') alerts.push(...r.value.map((x) => ({ cat: checks[i][0], src: SRC[checks[i][0]] || 'D', ...x }))); else { failed.push(checks[i][0]); console.error(`alerts ${checks[i][0]} check failed:`, r.reason && r.reason.message); } });
   const rank = { high: 0, warn: 1 };
   alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
-  return { month: p.month, month_name: p.month_name, alerts, failed };
+  const mn = p ? p.month_name : now.toLocaleDateString('fr-FR', { month: 'long', timeZone: 'UTC' });
+  return { month: p ? p.month : iso(now).slice(0, 7), month_name: mn, alerts, failed };
 }
 
 module.exports = { allAlerts, buildUp };

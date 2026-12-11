@@ -28,11 +28,16 @@
   #bell-panel { position:fixed; top:54px; right:16px; width:min(420px,92vw); max-height:70vh; overflow:auto; z-index:20; box-shadow:0 6px 24px rgba(0,0,0,.25) } #bell-panel .al { border-top:1px solid var(--line); padding:8px 0 } #bell-panel .al:first-of-type { border-top:0 } #bell-panel .al b { display:block } #bell-panel .al small { color:var(--mute) }
   #bell-panel .al.high b { color:var(--bad) } #bell-panel .al.warn b { color:#b87a00 } #bell-panel .new { background:var(--bad); color:#fff; border-radius:8px; font-size:10px; padding:1px 6px; margin-left:6px }
   #toasts { position:fixed; top:60px; right:16px; z-index:30; display:flex; flex-direction:column; gap:8px; width:min(380px,92vw) } .toast { background:var(--panel); border:1px solid var(--line); border-left:5px solid #e0a100; border-radius:8px; padding:10px 12px; box-shadow:0 6px 24px rgba(0,0,0,.3); cursor:pointer } .toast.high { border-left-color:var(--bad) } .toast b { display:block; margin-bottom:2px }
+  #bell-panel .tag { display:inline-block; min-width:26px; text-align:center; border:1px solid var(--line); border-radius:5px; font-size:10px; font-weight:700; padding:0 4px; margin-right:6px; color:var(--mute) }
+  .kpis { display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 10px } .kpi { flex:1 1 140px; border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:var(--bg) } .kpi small { display:block; color:var(--mute); font-size:11px } .kpi b { font-size:20px } .kpi i { font-style:normal; font-size:12px }
+  .pill { display:inline-block; border-radius:10px; padding:1px 9px; font-size:12px; color:#fff; background:var(--good); margin-left:8px } .pill.w { background:#e0a100 } .pill.b { background:var(--bad) }
+  .gz-chart { width:100%; height:auto; display:block } .gz-chart text { fill:var(--mute); font-size:10px } .gz-leg span { margin-right:14px; font-size:12px } .gz-leg i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px }
+  #gz-body table td,#gz-body table th { text-align:right } #gz-body table td:first-child,#gz-body table th:first-child { text-align:left }
   @media print { #bell, #bell-panel, #toasts { display:none } }
   [hidden] { display:none !important } .spacer { flex:1 }
   @media print { header nav, #dep-sub, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
-<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button></nav><button type="button" id="bell" title="Alertes de dépenses" aria-label="Alertes de dépenses">🔔<span id="bell-n" hidden></span></button></header>
+<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button><button type="button" data-t="gaz">Gaz</button></nav><button type="button" id="bell" title="Alertes" aria-label="Alertes">🔔<span id="bell-n" hidden></span></button></header>
 <div id="bell-panel" class="card" hidden></div><div id="toasts"></div>
 <main id="app">
   <div class="bar">
@@ -92,6 +97,10 @@
       <div class="note">Prix net (après remise), hors TVA, comparé au dernier achat du même article avant celui-ci. Un gros achat est une ligne de BL dont le montant HT dépasse la moyenne des lignes de sa famille sur les 12 mois précédents (au moins 5 achats).</div>
     </div>
   </div>
+</main>
+<main id="gaz" hidden>
+  <div class="bar"><span id="gz-info" class="msg" style="margin:0"></span><span class="spacer"></span><button type="button" id="gz-reload">Actualiser</button><button type="button" id="gz-csv">Exporter (Excel/CSV)</button><button type="button" id="gz-print">Imprimer</button></div>
+  <div id="gz-err" class="err"></div><div id="gz-body"></div>
 </main>
 <script>
 // Answers are kept 5 minutes in the page: going back to a period / view already opened is instant. "Actualiser" (fresh) always asks again.
@@ -295,22 +304,23 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
   // ---- bell: alerts computed by the server from the figures (this month vs last month); checked when the page opens and every 5 minutes
   const SEEN = 'gmao_spend_seen'; const seenSet = () => { try { return new Set(JSON.parse(localStorage.getItem(SEEN) || '[]')); } catch (e) { return new Set(); } };
   const toasted = new Set(); let bellD = null;
-  const CATN = { budget: 'Budget du mois', price: 'Prix', big: 'Gros achat', ytd: 'Année en cours', unbilled: 'Facturation', late: 'Commandes', fuel: 'Gasoil', unused: 'Stock immobilisé', stock: 'Stock', supplier: 'Fournisseurs' };
+  const CATN = { budget: 'Budget du mois', price: 'Prix', big: 'Gros achat', ytd: 'Année en cours', unbilled: 'Facturation', late: 'Commandes', fuel: 'Gasoil', unused: 'Stock immobilisé', stock: 'Stock', supplier: 'Fournisseurs', gaz: 'Gaz' };
+  const SRCN = { 'E/S': 'Entrées / sorties', D: 'Dépenses', G: 'Gaz' };
   const bellNew = () => { const sn = seenSet(); return ((bellD && bellD.alerts) || []).filter((a) => !sn.has(a.key)); };
   function drawBell() {
-    const n = bellNew().length; const el = $('bell-n'); el.hidden = !n; el.textContent = n; $('bell').title = n ? `${n} nouvelle(s) alerte(s) de dépenses` : 'Alertes de dépenses';
+    const n = bellNew().length; const el = $('bell-n'); el.hidden = !n; el.textContent = n; $('bell').title = n ? `${n} nouvelle(s) alerte(s)` : 'Alertes';
     if (!$('bell-panel').hidden) drawPanel();
   }
   function drawPanel() {
     const sn = seenSet(); const al = (bellD && bellD.alerts) || [];
-    $('bell-panel').innerHTML = `<h3>Alertes de dépenses${bellD ? ' · ' + esc(bellD.month_name) : ''}</h3>` + (al.length ? al.map((a) => `<div class="al ${a.severity}"><b>${esc(a.title)}${sn.has(a.key) ? '' : '<span class="new">nouveau</span>'}</b><small>${esc(CATN[a.cat] || '')}</small><br>${esc(a.body)}</div>`).join('')
+    $('bell-panel').innerHTML = `<h3>Alertes${bellD ? ' · ' + esc(bellD.month_name) : ''}</h3>` + (al.length ? al.map((a) => `<div class="al ${a.severity}"><span class="tag" title="${esc(SRCN[a.src] || '')}">${esc(a.src || 'D')}</span><b>${esc(a.title)}${sn.has(a.key) ? '' : '<span class="new">nouveau</span>'}</b><small>${esc(CATN[a.cat] || '')}</small><br>${esc(a.body)}</div>`).join('')
       : '<div class="note">Aucune alerte pour le moment.</div>')
-      + '<div class="note">Budget du mois (80 % puis 100 % du mois précédent, rythme), hausses de prix, gros achats, année en cours, BL non facturés, commandes en retard, gasoil, articles achetés jamais sortis, stock qui se remplit, fournisseur dominant. Mise à jour toutes les 5 minutes tant que cette page est ouverte.' + (bellD && bellD.failed && bellD.failed.length ? ' <b>Contrôle indisponible : ' + esc(bellD.failed.join(', ')) + '.</b>' : '') + '</div>'
+      + '<div class="note">Étiquettes : <b>D</b> Dépenses (budget du mois, prix, gros achats, année en cours, gasoil, fournisseur dominant), <b>E/S</b> Entrées / sorties (BL non facturés, commandes en retard, achetés jamais sortis, stock qui se remplit), <b>G</b> Gaz (enregistreur, poste ou journée élevés, consommation nulle, pic). Mise à jour toutes les 5 minutes tant que cette page est ouverte.' + (bellD && bellD.failed && bellD.failed.length ? ' <b>Contrôle indisponible : ' + esc(bellD.failed.join(', ')) + '.</b>' : '') + '</div>'
       + (window.isSecureContext && window.Notification && Notification.permission === 'default' ? '<button type="button" id="bell-perm">Activer les notifications du navigateur</button>' : '');
     const bp = $('bell-perm'); if (bp) bp.onclick = async () => { await Notification.requestPermission(); drawPanel(); };
   }
   function toast(a) {
-    const t = document.createElement('div'); t.className = 'toast ' + a.severity; t.innerHTML = `<b>🔔 ${esc(a.title)}</b>${esc(a.body)}`;
+    const t = document.createElement('div'); t.className = 'toast ' + a.severity; t.innerHTML = `<b>🔔 ${a.src ? '[' + esc(a.src) + '] ' : ''}${esc(a.title)}</b>${esc(a.body)}`;
     t.onclick = () => { t.remove(); openBell(); }; $('toasts').appendChild(t); setTimeout(() => t.remove(), 20000);
     try { if (window.isSecureContext && window.Notification && Notification.permission === 'granted') new Notification(a.title, { body: a.body }); } catch (e) { /* not available */ }
   }
@@ -407,6 +417,92 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
     lines.push([], ['GROS ACHATS'], ['Code', 'Article', 'Famille', 'Fournisseur', 'Date', 'Qté', 'Montant HT', 'Montant TTC', 'Habituel HT', 'Facteur']);
     d.big.forEach((r) => lines.push([r.code, r.article, r.famille, r.fournisseur, r.date, nCsv(r.qte), nCsv(r.ht), nCsv(r.ttc), nCsv(r.usual_ht), nCsv(r.times)]));
     saveCsv(`prix_et_gros_achats_${d.from}_${d.to}.csv`, lines); };
+})();
+</script>
+<script>
+// Gaz: dashboard from the gas loggers' data (read by the server every hh:12)
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const f0 = (v) => (v == null ? '—' : Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 0 }));
+  const f1 = (v) => (v == null ? '—' : Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 1 }));
+  const sum = (o) => Object.values(o || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  const dFr = (s) => (s ? String(s).slice(0, 10).split('-').reverse().join('/') : '');
+  const tFr = (s) => (s ? dFr(s) + ' ' + String(s).slice(11, 16) : '—');
+  const COL = ['#1f6feb', '#e0a100', '#1a7f37', '#8250df', '#d1242f'];
+  const SHC = { S1: '#1f6feb', S2: '#e0a100', S3: '#6e7781' };
+  let G = null; let timer = null;
+  const val = (o) => { const v = o && o.values ? Object.values(o.values).filter((x) => x != null) : []; return v.length ? v.reduce((a, b) => a + b, 0) : null; };
+  const nice = (m) => { const e = Math.pow(10, Math.floor(Math.log10(Math.max(1, m)))); const f = m / e; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * e; };
+
+  function line(p) {                                    // 10-minute consumption, one line per counter
+    const pts = p.series; if (pts.length < 2) return '<div class="note">Pas encore assez de lectures pour le graphique.</div>';
+    const W = 860, H = 230, L = 46, R = 10, T = 10, B = 28; const t0 = new Date(pts[0].t.replace(' ', 'T')).getTime(), t1 = new Date(pts[pts.length - 1].t.replace(' ', 'T')).getTime();
+    const max = nice(Math.max(1, ...pts.flatMap((x) => p.counters.map((k) => x.c[k] || 0)))); const X = (t) => L + (t - t0) / Math.max(1, t1 - t0) * (W - L - R); const Y = (v) => T + (1 - v / max) * (H - T - B);
+    let g = ''; for (let i = 0; i <= 4; i++) { const v = max * i / 4; g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L - 6}" y="${Y(v) + 3}" text-anchor="end">${f0(v)}</text>`; }
+    const step = 6 * 3600000; for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) { const d = new Date(t); g += `<text x="${X(t)}" y="${H - 8}" text-anchor="middle">${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}h</text>`; }
+    const ls = p.counters.map((k, i) => `<polyline fill="none" stroke="${COL[i % COL.length]}" stroke-width="1.6" points="${pts.map((x) => X(new Date(x.t.replace(' ', 'T')).getTime()).toFixed(1) + ',' + Y(x.c[k] || 0).toFixed(1)).join(' ')}"/>`).join('');
+    const hit = pts.map((x) => `<circle cx="${X(new Date(x.t.replace(' ', 'T')).getTime()).toFixed(1)}" cy="${Y(Math.max(...p.counters.map((k) => x.c[k] || 0))).toFixed(1)}" r="4" fill="transparent"><title>${esc(tFr(x.t))} : ${esc(p.counters.map((k) => k + ' ' + f1(x.c[k])).join(' · '))} m³</title></circle>`).join('');
+    return `<svg class="gz-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Consommation par 10 minutes">${g}${ls}${hit}</svg><div class="gz-leg">${p.counters.map((k, i) => `<span><i style="background:${COL[i % COL.length]}"></i>${esc(k)}</span>`).join('')}<span style="color:var(--mute)">m³ par 10 minutes, 48 dernières heures</span></div>`;
+  }
+  function bars(p) {                                    // one bar per shift
+    const sh = p.shifts.filter((s) => s.total != null); if (!sh.length) return '<div class="note">Aucun poste enregistré pour le moment.</div>';
+    const W = 860, H = 230, L = 46, R = 10, T = 10, B = 40; const max = nice(Math.max(1, ...sh.map((s) => s.total))); const bw = (W - L - R) / sh.length; const Y = (v) => T + (1 - v / max) * (H - T - B);
+    let g = ''; for (let i = 0; i <= 4; i++) { const v = max * i / 4; g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L - 6}" y="${Y(v) + 3}" text-anchor="end">${f0(v)}</text>`; }
+    const b = sh.map((s, i) => { const x = L + i * bw + bw * 0.15, w = bw * 0.7; const op = s.status === 'Complete' ? 1 : 0.45;
+      return `<rect x="${x.toFixed(1)}" y="${Y(s.total).toFixed(1)}" width="${w.toFixed(1)}" height="${(H - B - Y(s.total)).toFixed(1)}" fill="${SHC[s.shift] || '#888'}" opacity="${op}"><title>${esc(s.key)} (${esc(s.name)}) : ${f0(s.total)} m³${s.status !== 'Complete' ? ' · ' + esc(s.status) : ''}</title></rect>`
+        + `<text x="${(x + w / 2).toFixed(1)}" y="${H - 24}" text-anchor="middle">${esc(s.shift)}</text>` + (s.shift === 'S1' ? `<text x="${(x + w / 2).toFixed(1)}" y="${H - 11}" text-anchor="middle">${esc(dFr(s.date).slice(0, 5))}</text>` : ''); }).join('');
+    return `<svg class="gz-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Consommation par poste">${g}${b}</svg><div class="gz-leg"><span><i style="background:${SHC.S1}"></i>S1 matin 05-13</span><span><i style="background:${SHC.S2}"></i>S2 après-midi 13-21</span><span><i style="background:${SHC.S3}"></i>S3 nuit 21-05</span><span style="color:var(--mute)">m³ par poste, poste en cours en clair</span></div>`;
+  }
+  function pill(p) {
+    if (!p.ok && !p.counters.length) return '<span class="pill b">Injoignable</span>';
+    if (!p.ok) return '<span class="pill b" title="' + esc(p.error) + '">Injoignable : dernières données</span>';
+    if (p.age_min == null || p.age_min > 60) return '<span class="pill w">Pas de lecture récente</span>';
+    return '<span class="pill">OK</span>';
+  }
+  function plc(p) {
+    if (!p.counters.length) return `<div class="card"><h3>${esc(p.plc)} ${pill(p)}</h3><div class="err">${esc(p.error || 'Aucune donnée.')}</div></div>`;
+    const cur = p.current_shift; const avg = cur && p.shift_avg[cur.shift] ? p.shift_avg[cur.shift].avg : null;
+    const run = p.running || {};
+    const kpi = (t, v, sub) => `<div class="kpi"><small>${t}</small><b>${f0(v)}</b> m³${sub ? `<br><i>${sub}</i>` : ''}</div>`;
+    const rows = p.counters.map((k, i) => `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;background:${COL[i % COL.length]}"></i>${esc(k)}</td><td>${f0(p.current && p.current[k])}</td><td>${f0(run.day && run.day.values[k])}</td><td>${f0(run.week && run.week.values[k])}</td><td>${f0(run.month && run.month.values[k])}</td><td>${cur ? f0(cur.values[k]) : '—'}</td></tr>`).join('');
+    const days = p.days.length ? `<h3>Derniers jours complets</h3><div style="overflow-x:auto"><table><thead><tr><th>Jour (05:00 → 05:00)</th>${p.counters.map((k) => `<th>${esc(k)}</th>`).join('')}<th>Total</th></tr></thead><tbody>${p.days.slice().reverse().map((d) => `<tr><td>${dFr(d.date)}</td>${p.counters.map((k) => `<td>${f0(d.values[k])}</td>`).join('')}<td><b>${f0(d.total)}</b></td></tr>`).join('')}</tbody></table></div>` : '';
+    const shs = `<h3>Postes</h3><div style="overflow-x:auto"><table><thead><tr><th>Poste</th><th>Début</th><th>Fin</th>${p.counters.map((k) => `<th>${esc(k)}</th>`).join('')}<th>Total</th><th>Statut</th></tr></thead><tbody>${p.shifts.slice().reverse().map((s) => `<tr><td>${esc(s.key)} · ${esc(s.name)}</td><td>${esc(tFr(s.start))}</td><td>${esc(tFr(s.end))}</td>${p.counters.map((k) => `<td>${f0(s.values[k])}</td>`).join('')}<td><b>${f0(s.total)}</b></td><td>${s.status === 'Complete' ? 'Complet' : s.status === 'In progress' ? 'En cours' : 'Incomplet' + (s.note ? ' (' + esc(s.note) + ')' : '')}</td></tr>`).join('')}</tbody></table></div>`;
+    return `<div class="card"><h3>${esc(p.plc)}${p.ip ? ' · ' + esc(p.ip) : ''} ${pill(p)}</h3><div class="note" style="margin-top:0">Dernière lecture de l'automate : ${esc(tFr(p.last_reading))}${p.fetched_at ? ' · données récupérées à ' + esc(new Date(p.fetched_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })) : ''}${p.ok ? '' : ' · ' + esc(p.error || '')}</div>`
+      + `<div class="kpis">${kpi("Aujourd'hui", val(run.day), run.day && run.day.from ? 'depuis le ' + dFr(run.day.from) + ' 05:00' : '')}${kpi('Cette semaine', val(run.week))}${kpi('Ce mois-ci', val(run.month))}${kpi(cur ? 'Poste en cours (' + esc(cur.shift) + ')' : 'Poste en cours', cur ? cur.total : null, avg ? 'moyenne du poste : ' + f0(avg) + ' m³' : '')}</div>`
+      + `<div style="overflow-x:auto"><table><thead><tr><th>Compteur</th><th>Index actuel</th><th>Aujourd'hui</th><th>Semaine</th><th>Mois</th><th>Poste en cours</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      + `<h3>Consommation par 10 minutes</h3>${line(p)}<h3>Consommation par poste</h3>${bars(p)}${days}${shs}</div>`;
+  }
+  function draw() {
+    if (!G) return;
+    if (!G.configured) { $('gz-body').innerHTML = '<div class="card"><h3>Gaz</h3><div class="note">Aucune source de gaz configurée. Dans <b>backend/.env</b>, renseigner <b>GAZ_SOURCES</b> avec l\'adresse de chaque enregistreur (ex. <b>http://192.168.1.50:8080</b>) puis redémarrer le serveur.</div></div>'; $('gz-info').textContent = ''; return; }
+    const ok = G.plcs.filter((p) => p.counters.length);
+    $('gz-info').textContent = `Lecture des enregistreurs toutes les heures à hh:12${G.at ? ' · dernière lecture à ' + new Date(G.at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : ''}${G.next_run ? ' · prochaine à ' + new Date(G.next_run).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : ''}`;
+    let tot = '';
+    if (ok.length > 1) {
+      const t = (k) => { const v = ok.map((p) => val(p.running && p.running[k])).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) : null; };
+      tot = `<div class="card"><h3>Total gaz (tous les compteurs)</h3><div class="kpis"><div class="kpi"><small>Aujourd'hui</small><b>${f0(t('day'))}</b> m³</div><div class="kpi"><small>Cette semaine</small><b>${f0(t('week'))}</b> m³</div><div class="kpi"><small>Ce mois-ci</small><b>${f0(t('month'))}</b> m³</div></div>`
+        + `<div style="overflow-x:auto"><table><thead><tr><th>Automate</th><th>Aujourd'hui</th><th>Semaine</th><th>Mois</th></tr></thead><tbody>${ok.map((p) => `<tr><td>${esc(p.plc)}</td><td>${f0(val(p.running && p.running.day))}</td><td>${f0(val(p.running && p.running.week))}</td><td>${f0(val(p.running && p.running.month))}</td></tr>`).join('')}</tbody></table></div></div>`;
+    }
+    $('gz-body').innerHTML = tot + G.plcs.map(plc).join('') + '<div class="note">Valeurs en m³ lues sur les compteurs des automates ; « aujourd\'hui », « semaine » et « mois » comptent à partir de 05:00 comme dans le bot. Les enregistreurs gardent 7 jours de détail. Les alertes de gaz sont dans la cloche 🔔 (étiquette G).</div>';
+  }
+  async function load(fresh) {
+    try { G = await window.pcGet('/api/pc/gaz' + (fresh ? '?fresh=1' : ''), fresh); $('gz-err').textContent = ''; draw(); }
+    catch (e) { $('gz-err').textContent = e.message; }
+  }
+  document.querySelectorAll('#tabs [data-t]').forEach((b) => b.addEventListener('click', () => {
+    const on = b.dataset.t === 'gaz'; $('gaz').hidden = !on; if (timer) { clearInterval(timer); timer = null; }
+    if (on) { load(); timer = setInterval(() => { if (!document.hidden) load(); }, 5 * 60 * 1000); }
+  }));
+  $('gz-reload').onclick = () => load(true);
+  $('gz-print').onclick = () => window.print();
+  $('gz-csv').onclick = () => {
+    if (!G) return; const cell = (v) => { const s = String(v == null ? '' : v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const lines = [['Automate', 'Poste', 'Nom', 'Début', 'Fin', 'Compteur', 'Consommation m3', 'Statut']];
+    G.plcs.forEach((p) => p.shifts.forEach((s) => p.counters.forEach((k) => lines.push([p.plc, s.key, s.name, s.start, s.end, k, (s.values[k] == null ? '' : String(s.values[k]).replace('.', ',')), s.status]))));
+    const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'gaz_postes.csv'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
 })();
 </script>
 </body></html>

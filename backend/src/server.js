@@ -110,6 +110,7 @@ app.get('/api/pc/depenses', lanOnly, require('./routes/achats').depenses);
 app.get('/api/pc/depenses/alerts', lanOnly, require('./routes/achats').alerts);
 app.get('/api/pc/depenses/pace', lanOnly, require('./routes/achats').pace);
 app.get('/api/pc/depenses/prix', lanOnly, require('./routes/achats').prix);
+app.get('/api/pc/gaz', lanOnly, async (req, res) => { try { res.json(await require('./gaz').snapshot(req.query.fresh === '1')); } catch (e) { console.error('gaz', e.message); res.status(500).json({ error: 'Lecture des données de gaz impossible.' }); } });
 app.use('/api/stock-insight', requireAuth, requireAny(['stock.insight', 'stock.valuation']), stockInsightRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 
@@ -123,4 +124,5 @@ app.listen(port, () => {
   console.log(`GMAO stock connector listening on port ${port}`);
   startFuelAlerts();
   startDailyAlerts();
+  require('./gaz').start();
 });
