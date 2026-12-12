@@ -205,6 +205,21 @@ VAT rules (same as the desktop, `backend_achat.cs`): HT = quantity x unit price 
 
 In Chrome / Edge, menu > "Enregistrer et partager" > "Créer un raccourci" (tick "Ouvrir dans une fenêtre") gives it its own icon.
 
+### PC page: brick plant production (`/briqueterie`)
+
+`http://<backend>:4000/briqueterie` shows, in the PC browser, the daily production recap that is typed by hand into the Excel workbook (sheet `Feuil2`): the last day entered (in orange when days are missing since), the month's kiln output, average per day, sales and B12 breakage rate, wagons out per day and per kiln, output and sales month by month (click a month to open it), the breakage rate per half-month (B12 / H16), the month's day-by-day table, and a **Contrôle de saisie** list of what the reading had to correct (a date typed in the wrong month or twice, a column without a date, a kiln figure that cannot be a wagon count, a day not entered).
+
+Set the file in `backend/.env` and restart:
+
+```
+RECAP_PRODUCTION_FILE=\\SERVEUR\Production\recap 2026.xlsx
+RECAP_PRODUCTION_SHEET=Feuil2
+```
+
+The backend reads the workbook where it is and never writes to it; it can stay open in Excel. It is read again only when it has been saved (its date or size changed); the page asks every 2 minutes and on **Actualiser**. A CSV export of the sheet (`;` or `,`) works too. The layout expected is the one of `Feuil2`: one block per month with the dates in a "libellés / date" row from column E, the labelled rows under it (Nature du produit, Total Production wg, Sortie four 1 / 2 wg, Total Sortie fours Wg, Total sortie fours pieces with H16 on the next row, vente en pieces emb / vrac), and the "TOTAL SORTIE FOUR … / taux de casse = x %" lines under the block. Stocks are not read. Like the other PC pages it needs **no login** and only answers on the **office network** (`PC_OPEN_PUBLIC=1` opens it to the tunnel too). Data: `GET /api/pc/briqueterie`.
+
+**Comparaison avec la base GMAO.** Under the month's table, the same days are read from the desktop app's production reports (`prod_rapport_general` with `prod_rapport_fab_produit`, `prod_rapport_four_sortie`, `prod_rapport_four_entre`, `prod_rapport_emb_produit`; the Jour / Soir / Nuit shifts of a day added up, quantities in wagons) and set beside the Excel: production wagons, wagons out of each kiln and in total, with each day marked *identique*, *écart* (half a wagon or more apart, in red), *pas de rapport GMAO* or *absent de l'Excel*. The GMAO kilns are matched to the Excel's "four 1" / "four 2" by the number at the end of their name in `equipement`. Kiln entries and packing (quantity / pallets) are shown from GMAO only, since the Excel has no such rows; sales and breakage rates exist only in the Excel. Read only. Data: `GET /api/pc/briqueterie/gmao?from=&to=` (400 days at most).
+
 ## Offline use on the phone
 
 **Reading.** Every screen already opened keeps its last answer on the phone (IndexedDB, up to ~300 screens, wiped at logout)

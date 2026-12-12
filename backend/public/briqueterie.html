@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Production briqueterie</title>
+<style>
+  :root { --bg:#f5f6f8; --panel:#fff; --ink:#1d2430; --mute:#667085; --line:#e3e6eb; --accent:#1f6feb; --bad:#b3261e; --good:#1a7f37; --warn:#9a6700;
+          --c1:#1f6feb; --c2:#e8730c; --c3:#8250df; --c4:#2da44e; --grid:#eceef2; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171c; --panel:#1d2128; --ink:#e8eaee; --mute:#98a1b0; --line:#2c323b; --accent:#5b9dff; --bad:#ff7b72; --good:#56d364; --warn:#e3b341;
+          --c1:#5b9dff; --c2:#f0883e; --c3:#a371f7; --c4:#56d364; --grid:#262b33; } }
+  * { box-sizing:border-box } body { margin:0; font:14px/1.4 system-ui,Segoe UI,Arial,sans-serif; background:var(--bg); color:var(--ink) }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--line) }
+  header h1 { font-size:17px; margin:0; flex:1 } main { padding:16px; max-width:1300px; margin:0 auto; display:flex; flex-direction:column; gap:14px }
+  select,button { font:inherit; padding:6px 9px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink) } button { cursor:pointer }
+  .src { color:var(--mute); font-size:12px } .err { color:var(--bad) }
+  .status { padding:10px 14px; border-radius:8px; border:1px solid var(--line); background:var(--panel) } .status.late { border-color:var(--warn); color:var(--warn); font-weight:600 }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px }
+  .card, .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; min-width:0 }
+  .card .l { font-size:12px; color:var(--mute) } .card .v { font-size:24px; font-weight:600; margin:4px 0; font-variant-numeric:tabular-nums; white-space:nowrap } .card .s { font-size:12px; color:var(--mute); font-variant-numeric:tabular-nums }
+  .up { color:var(--good) } .down { color:var(--bad) }
+  .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:14px }
+  h2 { font-size:15px; margin:0 0 2px } .note { color:var(--mute); font-size:12px; margin:0 0 8px }
+  .legend { display:flex; flex-wrap:wrap; gap:14px; font-size:12px; color:var(--mute); margin-bottom:6px } .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px }
+  .chart { position:relative; height:260px } .chart svg { display:block; width:100%; height:100% } .chart text { fill:var(--mute); font-size:11px }
+  .chart .grid { stroke:var(--grid) } .chart .axis { stroke:var(--line) } .chart .hit { fill:transparent; cursor:default } .chart .sel { stroke:var(--ink); stroke-width:1.5 }
+  .tip { position:absolute; pointer-events:none; background:var(--panel); border:1px solid var(--line); box-shadow:0 4px 14px rgba(0,0,0,.15); border-radius:6px; padding:6px 9px; font-size:12px; white-space:nowrap; z-index:2; font-variant-numeric:tabular-nums }
+  .tip b { display:block; margin-bottom:2px }
+  .tw { overflow-x:auto } table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums }
+  th,td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap } th { font-size:12px; color:var(--mute); font-weight:600 } th:nth-child(-n+2),td:nth-child(-n+2) { text-align:left }
+  .gt th { text-align:center } .gt th.l, .gt td.l { text-align:left } .gt th.grp { border-left:1px solid var(--line) } .gt td.sep { border-left:1px solid var(--line) }
+  .gt td.ko { color:var(--bad); font-weight:600 } .gt tr.ok td.st { color:var(--good) } .gt tr.ko td.st { color:var(--bad); font-weight:600 } .gt tr.abs td { color:var(--warn) }
+  .gsum { display:flex; flex-wrap:wrap; gap:6px 18px; margin:0 0 8px; font-size:13px } .gsum b { font-variant-numeric:tabular-nums }
+  tr.miss td { color:var(--warn) } tr.tot td { font-weight:600; background:var(--bg) }
+  ul.warn { margin:6px 0 0; padding-left:18px; color:var(--mute) } ul.warn li { margin:2px 0 } ul.warn b { color:var(--ink); font-weight:600 }
+  [hidden] { display:none !important }
+  @media print { header button, header select { display:none } body { background:#fff; color:#000 } }
+</style></head><body>
+<header>
+  <h1>Production briqueterie</h1>
+  <label class="src">Mois <select id="month" aria-label="Mois"></select></label>
+  <button type="button" id="reload">Actualiser</button>
+</header>
+<main>
+  <div class="src" id="src">Chargement…</div>
+  <div class="err" id="err" hidden></div>
+  <div class="status" id="status" hidden></div>
+
+  <section class="cards" id="cards" hidden>
+    <div class="card"><div class="l">Sortie fours — <span id="k-m1"></span></div><div class="v" id="k-pcs"></div><div class="s" id="k-pcs-s"></div></div>
+    <div class="card"><div class="l">Moyenne par jour</div><div class="v" id="k-avg"></div><div class="s" id="k-avg-s"></div></div>
+    <div class="card"><div class="l">Ventes (emb + vrac)</div><div class="v" id="k-sales"></div><div class="s" id="k-sales-s"></div></div>
+    <div class="card"><div class="l">Taux de casse B12</div><div class="v" id="k-casse"></div><div class="s" id="k-casse-s"></div></div>
+  </section>
+
+  <section class="panel" id="p-days" hidden>
+    <h2>Wagons sortis par jour — <span id="d-title"></span></h2>
+    <p class="note">Four 1 et four 2 empilés ; le trait montre les wagons produits.</p>
+    <div class="legend"><span><i class="sw" style="background:var(--c1)"></i>Four 1</span><span><i class="sw" style="background:var(--c2)"></i>Four 2</span><span><i class="sw" style="background:var(--ink)"></i>Production (wagons)</span></div>
+    <div class="chart" id="c-days"></div>
+  </section>
+
+  <div class="two">
+    <section class="panel" id="p-months" hidden>
+      <h2>Sortie fours et ventes par mois</h2>
+      <p class="note">Pièces. Cliquez un mois pour le détailler.</p>
+      <div class="legend"><span><i class="sw" style="background:var(--c1)"></i>Sortie fours</span><span><i class="sw" style="background:var(--c4)"></i>Ventes</span></div>
+      <div class="chart" id="c-months"></div>
+    </section>
+    <section class="panel" id="p-casse" hidden>
+      <h2>Taux de casse par quinzaine</h2>
+      <p class="note">Taux saisis sous chaque bloc mensuel.</p>
+      <div class="legend"><span><i class="sw" style="background:var(--c1)"></i>B12</span><span><i class="sw" style="background:var(--c3)"></i>H16</span></div>
+      <div class="chart" id="c-casse"></div>
+    </section>
+  </div>
+
+  <section class="panel" id="p-table" hidden>
+    <h2>Détail du mois</h2>
+    <div class="tw"><table>
+      <thead><tr><th>Date</th><th>Produit</th><th>Production wg</th><th>Four 1 wg</th><th>Four 2 wg</th><th>Sortie wg</th><th>Sortie pièces</th><th>Vente emb</th><th>Vente vrac</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel" id="p-gmao" hidden>
+    <h2>Comparaison avec la base GMAO — <span id="g-title"></span></h2>
+    <p class="note">Les mêmes jours lus dans les rapports de production du logiciel GMAO (postes Jour, Soir et Nuit additionnés). Un écart d'un demi-wagon ou plus est signalé.</p>
+    <div class="err" id="g-err" hidden></div>
+    <div class="gsum" id="g-sum"></div>
+    <div class="tw"><table class="gt"><thead id="g-head"></thead><tbody id="g-body"></tbody></table></div>
+  </section>
+
+  <section class="panel" id="p-warn" hidden>
+    <h2>Contrôle de saisie — <span id="w-title"></span></h2>
+    <p class="note">Ce que la lecture du fichier a dû corriger ou n'a pas trouvé. Les chiffres ci-dessus tiennent compte des corrections.</p>
+    <ul class="warn" id="warn"></ul>
+  </section>
+</main>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const int = (v) => Math.round(v).toLocaleString('fr-FR');
+  const mio = (v) => (v / 1e6).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' M';
+  const pct = (v) => v.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' %';
+  const signed = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' %';
+  const MOIS = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+  const MOIS_L = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+  const mShort = (m) => MOIS[+m.slice(5, 7) - 1]; const mLong = (m) => MOIS_L[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4);
+  const dLong = (d) => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+  const dShort = (d) => d.slice(8) + '/' + d.slice(5, 7);
+  const S = { data: null, month: null, gmao: new Map(), gPending: new Set() };
+  const REFRESH_MS = 2 * 60 * 1000;
+
+  // Without the Excel file (not configured, not found, unreadable) the page runs on the
+  // GMAO production reports alone: same days, no sales and no breakage rate.
+  async function loadGmaoOnly(why) {
+    const t = new Date(), pad = (n) => String(n).padStart(2, '0');
+    const r = await fetch(`/api/pc/briqueterie/gmao?from=${t.getFullYear()}-01-01&to=${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`);
+    const g = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`${why} — ${g.error || 'Base GMAO inaccessible.'}`);
+    const days = g.days.filter((x) => x.sortie_wg || x.fab_wg).map((x) => {
+      const k = (n) => Object.entries(x.sortie_fours).filter(([name]) => kilnNo(name) === n).reduce((a, [, v]) => a + v, 0);
+      const prods = Object.keys(x.sortie_produits).filter((p) => x.sortie_produits[p]);
+      return { date: x.date, month: x.date.slice(0, 7), product: prods.join('+'), prod_wg: x.fab_wg, four1_wg: k(1), four2_wg: k(2), sortie_wg: x.sortie_wg,
+        pcs_b12: null, pcs_h16: null, pcs_total: x.sortie_pcs, vente_emb: null, vente_vrac: null, postes: x.postes_liste };
+    });
+    return { gmaoOnly: true, why, modified: JSON.stringify(days.map((x) => [x.date, x.sortie_wg, x.prod_wg])), days, casse: [], warnings: [] };
+  }
+
+  async function load() {
+    try {
+      const r = await fetch('/api/pc/briqueterie');
+      let d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        if (r.status === 403) throw new Error("Accès refusé : page réservée au réseau de l'entreprise.");
+        d = await loadGmaoOnly(d.error || 'Fichier Excel illisible.');
+      }
+      const changed = !S.data || S.data.modified !== d.modified;
+      S.data = d; S.gmao.clear();
+      $('err').hidden = !d.gmaoOnly; $('err').textContent = d.gmaoOnly ? `${d.why} En attendant, la page affiche les rapports de production de la base GMAO (sans ventes ni taux de casse).` : '';
+      if (!d.days.length) throw new Error(d.gmaoOnly ? `${d.why} Aucun rapport de production GMAO cette année.` : 'Aucun jour lu dans le fichier.');
+      const months = [...new Set(d.days.map((x) => x.month))];
+      if (!S.month || !months.includes(S.month) || (changed && S.month === S.lastMonth)) S.month = months[months.length - 1];
+      S.lastMonth = months[months.length - 1];
+      $('month').innerHTML = months.slice().reverse().map((m) => `<option value="${m}">${esc(mLong(m))}</option>`).join('');
+      $('month').value = S.month;
+      draw();
+    } catch (x) { $('err').textContent = x.message; $('err').hidden = false; }
+    const when = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    $('src').textContent = S.data && S.data.gmaoOnly ? `Base GMAO (rapports de production) · vérifié à ${when} (toutes les 2 min)`
+      : S.data
+      ? `Fichier ${S.data.file}${S.data.sheet ? ' · feuille ' + S.data.sheet : ''} · enregistré le ${new Date(S.data.modified).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} · vérifié à ${when} (toutes les 2 min)`
+      : `Vérifié à ${when}`;
+  }
+
+  function monthStats(m) {
+    const rows = S.data.days.filter((d) => d.month === m);
+    const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+    const cas = S.data.casse.filter((c) => c.month === m && c.product === 'B12');
+    let casse = null;
+    if (cas.length && cas[0].month_rate_pct != null) casse = cas[0].month_rate_pct;
+    else if (cas.length) { const w = cas.reduce((a, c) => a + (c.pieces_declared || 0), 0); casse = w ? cas.reduce((a, c) => a + c.rate_pct * (c.pieces_declared || 0), 0) / w : cas[0].rate_pct; }
+    return { rows, days: rows.length, pcs: sum('pcs_total'), wg: sum('sortie_wg'), sales: sum('vente_emb') + sum('vente_vrac'), casse };
+  }
+
+  function draw() {
+    const d = S.data, m = S.month;
+    for (const id of ['cards', 'p-days', 'p-months', 'p-casse', 'p-table']) $(id).hidden = false;
+    // status: last day entered
+    const last = d.days[d.days.length - 1];
+    if (last) {
+      const today = new Date(); today.setHours(12, 0, 0, 0);
+      const late = Math.round((today - new Date(last.date + 'T12:00:00')) / 86400000) - 1;
+      $('status').hidden = false;
+      $('status').classList.toggle('late', late > 0);
+      $('status').textContent = `Dernier jour saisi : ${dLong(last.date)} — ${int(last.sortie_wg)} wagons sortis (${int(last.pcs_total)} pièces)` + (d.gmaoOnly ? '.' : `, ventes ${int(last.vente_emb + last.vente_vrac)} pièces.`)
+        + (late > 0 ? ` ${late} jour${late > 1 ? 's' : ''} sans saisie depuis.` : '');
+    }
+    const months = [...new Set(d.days.map((x) => x.month))];
+    const cur = monthStats(m), pi = months.indexOf(m), prev = pi > 0 ? monthStats(months[pi - 1]) : null;
+    $('k-m1').textContent = mLong(m);
+    $('k-pcs').textContent = mio(cur.pcs);
+    $('k-pcs-s').textContent = `${int(cur.wg)} wagons · ${cur.days} jours saisis`;
+    $('k-avg').textContent = int(cur.days ? cur.pcs / cur.days : 0);
+    const avgPrev = prev && prev.days ? prev.pcs / prev.days : null, avg = cur.days ? cur.pcs / cur.days : 0;
+    const ch = avgPrev ? ((avg - avgPrev) / avgPrev) * 100 : null;
+    $('k-avg-s').innerHTML = ch === null ? 'pièces / jour' : `pièces / jour · <span class="${ch >= 0 ? 'up' : 'down'}">${signed(ch)}</span> vs ${esc(MOIS_L[+months[pi - 1].slice(5) - 1])}`;
+    $('k-sales').textContent = d.gmaoOnly ? '—' : mio(cur.sales);
+    $('k-sales-s').textContent = d.gmaoOnly ? 'pas dans la base GMAO (fichier Excel)' : cur.pcs ? `${pct((cur.sales / cur.pcs) * 100)} de la sortie fours` : '';
+    $('k-casse').textContent = cur.casse === null ? '—' : pct(cur.casse);
+    $('k-casse-s').innerHTML = cur.casse === null ? (d.gmaoOnly ? 'pas dans la base GMAO (fichier Excel)' : 'pas encore saisi pour ce mois')
+      : prev && prev.casse !== null ? `<span class="${cur.casse <= prev.casse ? 'up' : 'down'}">${pct(prev.casse)}</span> le mois précédent` : '';
+    $('d-title').textContent = mLong(m);
+    drawDays(cur.rows);
+    drawMonths(months.map((x) => ({ m: x, ...monthStats(x) })));
+    drawCasse();
+    drawTable(cur.rows, m);
+    drawGmao();
+    const w = d.warnings.filter((x) => x.date.slice(0, 7) === m);
+    $('p-warn').hidden = !w.length; $('w-title').textContent = mLong(m);
+    $('warn').innerHTML = w.map((x) => `<li><b>${esc(dShort(x.date))}</b> ${esc(x.text)}</li>`).join('');
+  }
+
+  // ---- small SVG helpers
+  function frame(el, left) {
+    el.innerHTML = '';
+    const W = el.clientWidth, H = el.clientHeight, m = { t: 10, r: 8, b: 22, l: left || 42 };
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('role', 'img');
+    el.appendChild(svg);
+    const tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; el.appendChild(tip);
+    const showTip = (html, ev) => {
+      tip.innerHTML = html; tip.hidden = false;
+      const r = el.getBoundingClientRect(); let x = ev.clientX - r.left + 12; const y = ev.clientY - r.top - tip.offsetHeight - 8;
+      if (x + tip.offsetWidth > W) x = Math.max(0, ev.clientX - r.left - tip.offsetWidth - 12);
+      tip.style.left = x + 'px'; tip.style.top = Math.max(0, y) + 'px';
+    };
+    return { svg, W, H, m, add: (tag, a) => { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in a) n.setAttribute(k, a[k]); svg.appendChild(n); return n; }, showTip, hideTip: () => { tip.hidden = true; } };
+  }
+  function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const k of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (k * p >= v) return k * p; return 10 * p; }
+  function yAxis(f, max, fmt) {
+    const y = (v) => f.H - f.m.b - (v / max) * (f.H - f.m.t - f.m.b);
+    for (let i = 0; i <= 4; i++) {
+      const v = (max / 4) * i, yy = y(v);
+      f.add('line', { x1: f.m.l, x2: f.W - f.m.r, y1: yy, y2: yy, class: i ? 'grid' : 'axis' });
+      const t = f.add('text', { x: f.m.l - 6, y: yy + 4, 'text-anchor': 'end' }); t.textContent = fmt(v);
+    }
+    return y;
+  }
+
+  function drawDays(rows) {
+    const el = $('c-days'), f = frame(el, 34);
+    f.svg.setAttribute('aria-label', 'Wagons sortis par jour, four 1 et four 2 empilés');
+    const last = rows.length ? +rows[rows.length - 1].date.slice(8) : 28;
+    const nDays = Math.max(last, new Date(+S.month.slice(0, 4), +S.month.slice(5, 7), 0).getDate());
+    const max = niceMax(Math.max(10, ...rows.map((r) => Math.max(r.four1_wg + r.four2_wg, r.prod_wg))));
+    const y = yAxis(f, max, (v) => int(v));
+    const step = (f.W - f.m.l - f.m.r) / nDays, bw = Math.max(2, step * 0.7);
+    const x = (day) => f.m.l + (day - 0.5) * step;
+    const byDay = new Map(rows.map((r) => [+r.date.slice(8), r]));
+    for (let day = 1; day <= nDays; day++) {
+      if (day === 1 || day % (step < 18 ? 5 : 2) === 0) { const t = f.add('text', { x: x(day), y: f.H - 6, 'text-anchor': 'middle' }); t.textContent = day; }
+      const r = byDay.get(day); if (!r) continue;
+      f.add('rect', { x: x(day) - bw / 2, width: bw, y: y(r.four1_wg), height: y(0) - y(r.four1_wg), fill: 'var(--c1)' });
+      f.add('rect', { x: x(day) - bw / 2, width: bw, y: y(r.four1_wg + r.four2_wg), height: y(r.four1_wg) - y(r.four1_wg + r.four2_wg), fill: 'var(--c2)' });
+    }
+    const pts = rows.map((r) => `${x(+r.date.slice(8))},${y(r.prod_wg)}`).join(' ');
+    if (rows.length > 1) f.add('polyline', { points: pts, fill: 'none', stroke: 'var(--ink)', 'stroke-width': 1.5, 'stroke-dasharray': '4 3' });
+    for (let day = 1; day <= nDays; day++) {
+      const r = byDay.get(day);
+      const h = f.add('rect', { x: x(day) - step / 2, width: step, y: f.m.t, height: f.H - f.m.t - f.m.b, class: 'hit' });
+      h.addEventListener('mousemove', (ev) => f.showTip(r
+        ? `<b>${esc(dLong(r.date))}</b>${esc(r.product || '')}<br>Four 1 : ${int(r.four1_wg)} · Four 2 : ${int(r.four2_wg)} wagons<br>Production : ${r.prod_wg.toLocaleString('fr-FR')} wagons<br>Sortie : ${int(r.pcs_total)} pièces`
+        : `<b>${day}/${S.month.slice(5)}</b>non saisi`, ev));
+      h.addEventListener('mouseleave', f.hideTip);
+    }
+  }
+
+  function drawMonths(ms) {
+    const el = $('c-months'), f = frame(el, 44);
+    f.svg.setAttribute('aria-label', 'Sortie fours (barres) et ventes (ligne) par mois, en pièces');
+    const max = niceMax(Math.max(...ms.map((r) => Math.max(r.pcs, r.sales))));
+    const y = yAxis(f, max, (v) => (v ? (v / 1e6).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' M' : '0'));
+    const step = (f.W - f.m.l - f.m.r) / ms.length, bw = step * 0.6, x = (i) => f.m.l + (i + 0.5) * step;
+    ms.forEach((r, i) => {
+      f.add('rect', { x: x(i) - bw / 2, width: bw, y: y(r.pcs), height: y(0) - y(r.pcs), rx: 2, fill: 'var(--c1)', class: r.m === S.month ? 'sel' : '' , opacity: r.m === S.month ? 1 : 0.75 });
+      if (step > 26 || i % 2 === 0) { const t = f.add('text', { x: x(i), y: f.H - 6, 'text-anchor': 'middle' }); t.textContent = mShort(r.m); }
+    });
+    if (!S.data.gmaoOnly) {
+      f.add('polyline', { points: ms.map((r, i) => `${x(i)},${y(r.sales)}`).join(' '), fill: 'none', stroke: 'var(--c4)', 'stroke-width': 2 });
+      ms.forEach((r, i) => f.add('circle', { cx: x(i), cy: y(r.sales), r: 3, fill: 'var(--c4)' }));
+    }
+    ms.forEach((r, i) => {
+      const h = f.add('rect', { x: x(i) - step / 2, width: step, y: f.m.t, height: f.H - f.m.t - f.m.b, class: 'hit' });
+      h.style.cursor = 'pointer';
+      h.addEventListener('mousemove', (ev) => f.showTip(`<b>${esc(mLong(r.m))}</b>Sortie fours : ${int(r.pcs)}<br>${S.data.gmaoOnly ? '' : `Ventes : ${int(r.sales)}<br>`}${r.days} jours saisis`, ev));
+      h.addEventListener('mouseleave', f.hideTip);
+      h.addEventListener('click', () => { S.month = r.m; $('month').value = r.m; draw(); });
+    });
+  }
+
+  function drawCasse() {
+    const el = $('c-casse'), f = frame(el, 38);
+    f.svg.setAttribute('aria-label', 'Taux de casse par quinzaine, B12 et H16');
+    const b12 = S.data.casse.filter((c) => c.product === 'B12'), h16 = S.data.casse.filter((c) => c.product === 'H16');
+    const keys = b12.map((c) => c.month + c.period);
+    if (!keys.length) { const t = f.add('text', { x: f.W / 2, y: f.H / 2, 'text-anchor': 'middle' }); t.textContent = 'Aucun taux de casse saisi'; return; }
+    const max = niceMax(Math.max(...S.data.casse.map((c) => c.rate_pct)) * 1.05);
+    const y = yAxis(f, max, (v) => v.toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' %');
+    const step = (f.W - f.m.l - f.m.r) / keys.length, x = (k) => f.m.l + (keys.indexOf(k) + 0.5) * step;
+    let lastM = null, n = 0;
+    b12.forEach((c) => { if (c.month !== lastM) { lastM = c.month; if (n++ % (step < 14 ? 2 : 1) === 0) { const xx = x(c.month + c.period), t = f.add('text', { x: xx, y: f.H - 6, 'text-anchor': xx > f.W - 30 ? 'end' : 'start' }); t.textContent = mShort(c.month); } } });
+    for (const [list, col] of [[b12, 'var(--c1)'], [h16, 'var(--c3)']]) {
+      const pts = list.filter((c) => keys.includes(c.month + c.period));
+      if (pts.length > 1) f.add('polyline', { points: pts.map((c) => `${x(c.month + c.period)},${y(c.rate_pct)}`).join(' '), fill: 'none', stroke: col, 'stroke-width': 2 });
+      pts.forEach((c) => f.add('circle', { cx: x(c.month + c.period), cy: y(c.rate_pct), r: c.month === S.month ? 4.5 : 3, fill: col }));
+    }
+    b12.forEach((c) => {
+      const k = c.month + c.period, h = h16.find((z) => z.month + z.period === k);
+      const hit = f.add('rect', { x: x(k) - step / 2, width: step, y: f.m.t, height: f.H - f.m.t - f.m.b, class: 'hit' });
+      const lab = c.period === 'mois' ? 'mois entier' : c.period === 'Q1' ? '1re quinzaine' : `à partir du ${c.from_day}`;
+      hit.addEventListener('mousemove', (ev) => f.showTip(`<b>${esc(mLong(c.month))} — ${lab}</b>B12 : ${pct(c.rate_pct)}${h ? `<br>H16 : ${pct(h.rate_pct)}` : ''}${c.days ? `<br>${c.days} jours` : ''}`, ev));
+      hit.addEventListener('mouseleave', f.hideTip);
+    });
+  }
+
+  function drawTable(rows, m) {
+    const have = new Map(rows.map((r) => [r.date, r]));
+    const last = rows.length ? +rows[rows.length - 1].date.slice(8) : 0;
+    const out = [];
+    for (let day = 1; day <= last; day++) {
+      const date = `${m}-${String(day).padStart(2, '0')}`, r = have.get(date);
+      if (!r) { out.push(`<tr class="miss"><td>${esc(dShort(date))}</td><td colspan="8" style="text-align:left">non saisi</td></tr>`); continue; }
+      out.push(`<tr><td>${esc(dShort(date))}</td><td>${esc(r.product)}</td><td>${r.prod_wg.toLocaleString('fr-FR')}</td><td>${int(r.four1_wg)}</td><td>${int(r.four2_wg)}</td><td>${int(r.sortie_wg)}</td><td>${int(r.pcs_total)}</td><td>${r.vente_emb == null ? '—' : int(r.vente_emb)}</td><td>${r.vente_vrac == null ? '—' : int(r.vente_vrac)}</td></tr>`);
+    }
+    out.reverse(); // latest day first
+    const s = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+    if (rows.length) out.push(`<tr class="tot"><td>Total</td><td>${rows.length} jours</td><td>${int(s('prod_wg'))}</td><td>${int(s('four1_wg'))}</td><td>${int(s('four2_wg'))}</td><td>${int(s('sortie_wg'))}</td><td>${int(s('pcs_total'))}</td><td>${S.data.gmaoOnly ? '—' : int(s('vente_emb'))}</td><td>${S.data.gmaoOnly ? '—' : int(s('vente_vrac'))}</td></tr>`);
+    $('tbody').innerHTML = out.join('');
+  }
+
+  $('month').onchange = () => { S.month = $('month').value; draw(); };
+  // ---- comparison with the desktop production reports
+  const kilnNo = (name) => { const m = String(name).match(/(\d+)\s*$/) || String(name).match(/(\d+)/); return m ? Number(m[1]) : null; };
+  const nb = (v) => (v == null ? '—' : Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 2 }));
+  async function gLoad(m) {
+    if (S.gPending.has(m)) return; S.gPending.add(m);
+    const last = new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate();
+    try {
+      const r = await fetch(`/api/pc/briqueterie/gmao?from=${m}-01&to=${m}-${String(last).padStart(2, '0')}`);
+      const d = await r.json().catch(() => ({}));
+      S.gmao.set(m, r.ok ? d : { error: d.error || 'Base GMAO inaccessible.' });
+    } catch (x) { S.gmao.set(m, { error: 'Base GMAO inaccessible.' }); }
+    S.gPending.delete(m);
+    if (S.month === m) drawGmao();
+  }
+  function drawGmao() {
+    const m = S.month; $('p-gmao').hidden = !!S.data.gmaoOnly; if (S.data.gmaoOnly) return; $('g-title').textContent = mLong(m);
+    const g = S.gmao.get(m);
+    if (!g) { $('g-sum').textContent = 'Chargement…'; $('g-head').innerHTML = ''; $('g-body').innerHTML = ''; $('g-err').hidden = true; gLoad(m); return; }
+    $('g-err').hidden = !g.error; $('g-err').textContent = g.error || '';
+    if (g.error) { $('g-sum').textContent = ''; $('g-head').innerHTML = ''; $('g-body').innerHTML = ''; return; }
+    const kilns = g.kilns.length ? g.kilns : ['Four 1', 'Four 2'];
+    const excelKiln = (row, k) => { const n = kilnNo(k); return !row ? null : n === 1 ? row.four1_wg : n === 2 ? row.four2_wg : null; };
+    const ex = new Map(S.data.days.filter((x) => x.month === m).map((x) => [x.date, x]));
+    const gm = new Map(g.days.map((x) => [x.date, x]));
+    const dates = [...new Set([...ex.keys(), ...[...gm.values()].filter((x) => x.sortie_wg || x.fab_wg || x.entree_wg).map((x) => x.date)])].sort().reverse();
+    const off = (a, b) => a != null && b != null && Math.abs(a - b) >= 0.5;
+    const count = { ok: 0, ko: 0, noG: 0, noX: 0 };
+    const rows = dates.map((date) => {
+      const e = ex.get(date), q = gm.get(date);
+      const hasG = q && (q.sortie_wg || q.fab_wg);
+      const cells = [];
+      let bad = false;
+      const pair = (a, b) => { const k = hasG && e && off(a, b); bad = bad || k; return `<td class="sep">${e ? nb(a) : '—'}</td><td class="${k ? 'ko' : ''}">${hasG ? nb(b) : '—'}</td>`; };
+      cells.push(pair(e && e.prod_wg, q && q.fab_wg));
+      for (const k of kilns) cells.push(pair(excelKiln(e, k), q ? q.sortie_fours[k] || 0 : null));
+      cells.push(pair(e && e.sortie_wg, q && q.sortie_wg));
+      let st, cls;
+      if (!e) { st = "absent de l'Excel"; cls = 'abs'; count.noX++; }
+      else if (!hasG) { st = 'pas de rapport GMAO'; cls = 'abs'; count.noG++; }
+      else if (bad) { st = 'écart'; cls = 'ko'; count.ko++; }
+      else { st = 'identique'; cls = 'ok'; count.ok++; }
+      const postes = q && q.postes ? q.postes_liste.join(', ') : '—';
+      return `<tr class="${cls}"><td class="l">${esc(dShort(date))}</td><td class="l">${esc(postes)}</td>${cells.join('')}<td class="sep">${q && q.entree_wg ? nb(q.entree_wg) : '—'}</td><td>${q && (q.emb_quantite || q.emb_palettes) ? nb(q.emb_quantite) + ' / ' + nb(q.emb_palettes) : '—'}</td><td class="l st">${esc(st)}</td></tr>`;
+    });
+    $('g-head').innerHTML = `<tr><th class="l" rowspan="2">Date</th><th class="l" rowspan="2">Postes GMAO</th><th class="grp" colspan="2">Production wg</th>${kilns.map((k) => `<th class="grp" colspan="2">Sortie ${esc(k)} wg</th>`).join('')}<th class="grp" colspan="2">Sortie totale wg</th><th class="grp" rowspan="2">Entrée fours wg<br>(GMAO)</th><th rowspan="2">Emballage<br>qté / palettes</th><th class="l" rowspan="2">Résultat</th></tr>`
+      + `<tr>${['', ...kilns, ''].map(() => '<th class="grp">Excel</th><th>GMAO</th>').join('')}</tr>`;
+    $('g-body').innerHTML = rows.join('') || `<tr><td class="l" colspan="${6 + 2 * kilns.length + 3}">Aucun jour pour ce mois.</td></tr>`;
+    $('g-sum').innerHTML = `<span><b>${count.ok}</b> jours identiques</span><span class="${count.ko ? 'down' : ''}"><b>${count.ko}</b> avec écart</span><span><b>${count.noG}</b> sans rapport GMAO</span>${count.noX ? `<span><b>${count.noX}</b> dans GMAO mais pas dans l'Excel</span>` : ''}`;
+  }
+
+  $('reload').onclick = load;
+  let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.data && draw(), 150); });
+  setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+  load();
+})();
+</script>
+</body></html>
