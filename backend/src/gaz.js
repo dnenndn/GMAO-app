@@ -7,6 +7,7 @@
 // GAZ_SOURCES in backend/.env: comma separated list, each one of
 //   http://192.168.1.50:8080             the logger's own data port (recommended: always up to date)
 //   \\PC-GAZ\GasLogger\Gas_Four1         the logger's folder (or its .xlsx / _data.json file) on the network: reads gas_<PLC>_data.json
+//   \\PC-GAZ\GasLogger                  a folder holding one sub-folder per logger: reads all of them
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -55,6 +56,18 @@ function jsonFileFor(p) {
   if (/\.xlsx$/i.test(p)) return p.replace(/\.xlsx$/i, '_data.json');
   return p;
 }
+
+// a folder holding one sub-folder per logger (\\PC\GasLogger\Gas_Four1, Gas_Four2, ...) stands for all of them
+function expand(src) {
+  if (/^https?:\/\//i.test(src)) return [src];
+  try {
+    if (!fs.statSync(src).isDirectory() || fs.readdirSync(src).some((n) => /^gas_.*_data\.json$/i.test(n))) return [src];
+    const subs = fs.readdirSync(src, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => path.join(src, d.name))
+      .filter((d) => { try { return fs.readdirSync(d).some((n) => /^gas_.*_data\.json$/i.test(n)); } catch (e) { return false; } });
+    return subs.length ? subs : [src];
+  } catch (e) { return [src]; }                       // unreachable: kept as a source that reports its error
+}
+const allSources = () => sources().flatMap(expand);
 
 async function readSource(src) {
   if (/^https?:\/\//i.test(src)) return normalize(await getJson(src.replace(/\/+$/, '').replace(/\/api\/data$/, '') + '/api/data'), src);
@@ -108,7 +121,7 @@ let SNAP = { at: null, entries: new Map(), configured: false }; let inflight = n
 async function refresh() {
   if (inflight) return inflight;
   inflight = (async () => {
-    const list = sources(); const old = SNAP.entries; const entries = new Map();
+    const list = allSources(); const old = SNAP.entries; const entries = new Map();
     const res = await Promise.all(list.map(async (s) => {
       try { return { source: s, ok: true, error: null, at: new Date(), data: await readSource(s) }; }
       catch (e) { const o = old.get(s); console.error(`gaz: ${s}: ${e.message}`); return { source: s, ok: false, error: e.message, at: o ? o.at : null, tried: new Date(), data: o ? o.data : null }; }
