@@ -6,8 +6,8 @@
 //    every réception on an OF (with the new état), and a daily summary (TELEGRAM_DAILY_AT).
 //  - Only the chats listed in TELEGRAM_ALLOWED_CHATS get data. Anybody else is told their own chat id (to give to the
 //    administrator) and nothing more.
-//  - "Mécanique" = the article belongs to a famille OR a sous-famille whose name contains TELEGRAM_MECA_MATCH
-//    (default MECAN, accents and case ignored; several patterns separated by commas). /filtre shows what it matches.
+//  - "Mécanique" = the middle part of the article code (MEC-ROUL-0012 -> ROUL) is in TELEGRAM_MECA_CODES (built-in default list),
+//    and/or the article's famille / sous-famille name contains a TELEGRAM_MECA_MATCH word. The "Filtre mécanique" button shows what matches.
 //  - Long polling (the bot calls Telegram, nothing has to be opened on the firewall). Needs Node 18+ (global fetch).
 // State (last ids already announced, who has alerts on) lives in a small JSON file: TELEGRAM_STATE_FILE.
 const fs = require('fs');
@@ -18,9 +18,16 @@ const env = (k, d) => (process.env[k] != null && process.env[k] !== '' ? process
 const token = () => env('TELEGRAM_BOT_TOKEN', '');
 const api_base = () => env('TELEGRAM_API', 'https://api.telegram.org');
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
-const patterns = () => String(env('TELEGRAM_MECA_MATCH', 'MECAN')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
+// "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
+const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
+const codes = () => [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
+const NORM = "'-' + replace(replace(replace(replace(ax.code_article, '/', '-'), '.', '-'), ' ', '-'), '_', '-') + '-'";   // MEC.ROUL/01 -> -MEC-ROUL-01-
+const codeOr = () => codes().map((c) => `(${NORM}) collate Latin1_General_CI_AI like '%-${c}-%'`).join(' or ');
+const patterns = () => String(env('TELEGRAM_MECA_MATCH', '')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
 const pollMs = () => Math.max(10, Number(env('TELEGRAM_POLL_SEC', 60))) * 1000;
 const showValues = () => /^(1|true|oui|yes)$/i.test(env('TELEGRAM_SHOW_VALUES', ''));
+const ofFrom = () => (/^\d{4}-\d{2}-\d{2}$/.test(env('TELEGRAM_OF_FROM', '')) ? env('TELEGRAM_OF_FROM', '') : '2026-01-01');
+const OF_RANGE = 'isnull(a.date_consultation, a.date_prevu) >= cast(@ofFrom as date)';   // only the OF created on / after TELEGRAM_OF_FROM (2026-01-01)
 const stateFile = () => env('TELEGRAM_STATE_FILE', path.join(__dirname, '..', 'telegram-state.json'));
 
 // ---------- small helpers
@@ -45,10 +52,15 @@ function period(k) {
 
 // "mécanique" condition on an article column; bind() adds the parameters to a request
 function meca(col) {
-  const ors = patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ') || '1 = 0';
-  return `exists (select 1 from tableau_article_sous_famille tt inner join sous_famille sf on sf.id = tt.id_sous_famille inner join famille f on f.id = sf.id_famille where tt.id_article = ${col} and (${ors}))`;
+  const parts = [];
+  if (codes().length) parts.push(`exists (select 1 from article ax where ax.id = ${col} and (${codeOr()}))`);
+  if (patterns().length) {
+    const ors = patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ');
+    parts.push(`exists (select 1 from tableau_article_sous_famille tt inner join sous_famille sf on sf.id = tt.id_sous_famille inner join famille f on f.id = sf.id_famille where tt.id_article = ${col} and (${ors}))`);
+  }
+  return parts.length ? '(' + parts.join(' or ') + ')' : '1 = 0';
 }
-function bind(request) { patterns().forEach((p, i) => request.input('m' + i, sql.NVarChar, '%' + p + '%')); return request; }
+function bind(request) { request.input('ofFrom', sql.NVarChar, ofFrom()); patterns().forEach((p, i) => request.input('m' + i, sql.NVarChar, '%' + p + '%')); return request; }
 async function q(text, params = {}) {
   const pool = await getPool(); const r = bind(pool.request());
   for (const [k, v] of Object.entries(params)) r.input(k, sql.NVarChar, v == null ? null : String(v));
@@ -57,11 +69,24 @@ async function q(text, params = {}) {
 
 // ---------- Telegram API
 let running = false; let offset = 0; let timer = null; let inPoll = false;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const netWhy = (e) => { const c = e && e.cause; return c ? `${c.code || c.name || ''} ${c.message || ''}`.trim() : (e && e.message) || String(e); };
+// A dropped connection ("fetch failed": reset socket, DNS hiccup, proxy) is retried; getUpdates is retried by its own loop.
 async function api(method, body, timeoutMs = 35000) {
-  const res = await fetch(`${api_base()}/bot${token()}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal: AbortSignal.timeout(timeoutMs) });
-  const j = await res.json().catch(() => ({}));
-  if (!j.ok) { const e = new Error(`Telegram ${method}: ${j.description || res.status}`); e.code = j.error_code || res.status; throw e; }
-  return j.result;
+  const tries = method === 'getUpdates' ? 1 : 3; let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetch(`${api_base()}/bot${token()}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), signal: AbortSignal.timeout(timeoutMs) });
+      const j = await res.json().catch(() => ({}));
+      if (!j.ok) { const e = new Error(`Telegram ${method}: ${j.description || res.status}`); e.code = j.error_code || res.status; if (e.code === 429) { await sleepMs(((j.parameters && j.parameters.retry_after) || 2) * 1000); last = e; continue; } throw e; }
+      return j.result;
+    } catch (e) {
+      if (e.code) throw e;                                  // an answer from Telegram: not a network problem
+      last = new Error(`réseau vers Telegram (${method}) : ${netWhy(e)}`); last.net = true;
+      if (i < tries - 1) await sleepMs(700 * (i + 1));
+    }
+  }
+  throw last;
 }
 const MENU = { keyboard: [['📋 OF', '⏰ OF en retard'], ['🔧 BSM mécanique', '📦 Sorties magasin'], ['📥 Réceptions', '📊 Résumé du jour'], ['🔔 Notifications', '🔎 Filtre mécanique'], ['ℹ️ Aide']], resize_keyboard: true, is_persistent: true };
 const periodKb = (cmd, cur) => ({ inline_keyboard: [Object.entries(PERIODS).map(([k, l]) => ({ text: (k === cur ? '• ' : '') + l, callback_data: `p:${cmd}:${k}` }))] });
@@ -116,6 +141,14 @@ function setNotif(chat, k) {
 // ---------- data -> text
 const head = (icon, title, sub) => `${icon} <b>${esc(title)}</b>${sub ? '\n<i>' + esc(sub) + '</i>' : ''}\n`;
 const none = '\nAucune donnée sur la période.';
+const mecaOr = () => patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ') || '1 = 0';
+// an empty list is only normal if the "mécanique" filter does match some articles: say so when it matches none
+async function emptyHint() {
+  try {
+    const n = Number(((await q(`select count(*) as n from article a where a.deleted = 0 and ${meca('a.id')}`))[0] || {}).n) || 0;
+    return n ? `\n(${n} article(s) mécaniques reconnus, aucun mouvement sur la période)` : '\n\n⚠️ <b>Le filtre « mécanique » ne reconnaît aucun article.</b>\nOuvrez 🔎 <b>Filtre mécanique</b> pour voir ce qui est reconnu (réglage TELEGRAM_MECA_CODES / TELEGRAM_MECA_MATCH dans le fichier .env).';
+  } catch (e) { return ''; }
+}
 
 async function bsmText(p) {
   const rows = await q(`select top 600 b.id, b.date_bsm, b.heure_bsm, b.n_ot, b.type_stock, u.login as createur, i.nom as receptionniste,
@@ -126,7 +159,7 @@ async function bsmText(p) {
     order by b.id desc`, { from: p.from, to: p.to });
   const by = new Map(); rows.forEach((r) => { if (!by.has(r.id)) by.set(r.id, { r, lines: [] }); by.get(r.id).lines.push(r); });
   let out = head('🔧', 'BSM mécanique', p.label) + `\n<b>${by.size}</b> BSM · <b>${rows.length}</b> ligne(s)\n`;
-  if (!by.size) return out + none;
+  if (!by.size) return out + none + await emptyHint();
   [...by.values()].slice(0, 12).forEach(({ r, lines }) => {
     out += `\n<b>BSM n° ${r.id}</b> · ${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}\n<i>${esc(r.type_stock || '')}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n`;
     lines.slice(0, 8).forEach((l) => { out += `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>\n`; });
@@ -147,7 +180,7 @@ async function sortiesText(p) {
   let out = head('📦', 'Sorties magasin mécanique', p.label) + `\n<b>${tot.nb || 0}</b> BSM · <b>${tot.arts || 0}</b> article(s) sorti(s)`;
   if (showValues()) out += ` · valeur <b>${m3(tot.valeur)}</b> TND HT`;
   out += '\n';
-  if (!rows.length) return out + none;
+  if (!rows.length) return out + none + await emptyHint();
   out += '\n<b>Les plus sortis</b>\n';
   rows.forEach((r, i) => { out += `${i + 1}. ${esc(t(r.designation, 38))} <code>${esc(r.code_article)}</code> : <b>${n2(r.qt)}</b> (${r.nb} BSM)${showValues() ? ' · ' + m3(r.valeur) : ''}\n`; });
   return out;
@@ -162,7 +195,7 @@ async function receptionsText(p) {
     order by r.id desc`, { from: p.from, to: p.to });
   const by = new Map(); rows.forEach((r) => { if (!by.has(r.id)) by.set(r.id, { r, lines: [] }); by.get(r.id).lines.push(r); });
   let out = head('📥', 'Réceptions mécaniques', p.label) + `\n<b>${by.size}</b> réception(s) · <b>${rows.length}</b> ligne(s)\n`;
-  if (!by.size) return out + none;
+  if (!by.size) return out + none + await emptyHint();
   [...by.values()].slice(0, 10).forEach(({ r, lines }) => {
     out += `\n<b>Réception n° ${r.id}</b> · ${fmtD(r.d)} ${fmtT(r.heure_reception)}\n<i>${esc(r.fournisseur || '')}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}</i>\n`;
     lines.slice(0, 8).forEach((l) => { out += `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}\n`; });
@@ -184,9 +217,9 @@ async function ofText(mode) {
   const where = { open: "isnull(a.etat, '') <> 'Soldé'", late: "isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date)", partial: "isnull(a.etat, '') = 'Partiellement Soldé'",
     done: "isnull(a.etat, '') = 'Soldé' and r.derniere >= dateadd(day, -30, cast(getdate() as date))", other: "isnull(a.etat, '') not in ('Soldé', 'Partiellement Soldé')", all: '1 = 1' }[mode] || '1 = 1';
   const order = mode === 'done' ? 'r.derniere desc' : mode === 'all' ? 'a.id desc' : 'a.date_prevu, a.id';
-  const rows = await q(`select top 25 ${OF_BASE.slice(7)} where ${where} order by ${order}`);
-  const par = await q("select isnull(etat, '') as etat, count(*) as nb from atelier_creer group by isnull(etat, '') order by count(*) desc");
-  const cnt = (await q(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a`))[0] || {};
+  const rows = await q(`select top 25 ${OF_BASE.slice(7)} where (${where}) and ${OF_RANGE} order by ${order}`);
+  const par = await q(`select isnull(a.etat, '') as etat, count(*) as nb from atelier_creer a where ${OF_RANGE} group by isnull(a.etat, '') order by count(*) desc`);
+  const cnt = (await q(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a where ${OF_RANGE}`))[0] || {};
   const title = { open: 'OF en cours', late: 'OF en retard', partial: 'OF partiellement soldés', done: 'OF soldés (30 derniers jours)', other: 'OF dans un autre état (ni soldé, ni partiellement soldé)', all: 'Tous les OF (les plus récents)' }[mode] || 'OF';
   let out = head('📋', title) + `\n<b>${cnt.ouverts || 0}</b> OF ouvert(s) dont <b>${cnt.retard || 0}</b> en retard\n`
     + 'Par état : ' + par.map((x) => `${esc(x.etat || 'Sans état')} <b>${x.nb}</b>`).join(' · ') + '\n\n';
@@ -201,8 +234,8 @@ async function resumeText(p) {
   const pr = { from: p.from, to: p.to };
   const b = await one(`select count(distinct b.id) as nb, count(*) as lignes from bsm_article ba inner join bsm b on b.id = ba.id_bsm where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}`, pr);
   const r = await one(`select count(distinct r.id) as nb, count(*) as lignes, sum(case when ra.qt_mauvais_etat > 0 then 1 else 0 end) as mauvais from reception r inner join reception_article ra on ra.id_reception = r.id where isnull(r.date_reel, r.date_reception) between cast(@from as date) and cast(@to as date) and ${meca('ra.id_article')}`, pr);
-  const o = await one(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a`);
-  const orc = await one(`select count(*) as nb, sum(qt_recu) as qt from atelier_reception where date_reception between cast(@from as date) and cast(@to as date)`, pr);
+  const o = await one(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a where ${OF_RANGE}`);
+  const orc = await one(`select count(*) as nb, sum(r.qt_recu) as qt from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier where r.date_reception between cast(@from as date) and cast(@to as date) and ${OF_RANGE}`, pr);
   return head('📊', 'Résumé', p.label)
     + `\n🔧 BSM mécanique : <b>${b.nb || 0}</b> (${b.lignes || 0} ligne(s))`
     + `\n📥 Réceptions mécaniques : <b>${r.nb || 0}</b> (${r.lignes || 0} ligne(s))${Number(r.mauvais) > 0 ? ` · ⚠️ ${r.mauvais} avec articles en mauvais état` : ''}`
@@ -211,13 +244,25 @@ async function resumeText(p) {
 }
 
 async function filtreText() {
-  const rows = await q(`select f.designation as famille, sf.designation as sous_famille, count(distinct tt.id_article) as nb
-    from famille f inner join sous_famille sf on sf.id_famille = f.id inner join tableau_article_sous_famille tt on tt.id_sous_famille = sf.id
-    where ${patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ') || '1 = 0'}
-    group by f.designation, sf.designation order by f.designation, sf.designation`);
-  let out = head('🔎', 'Filtre « mécanique »') + `\nMotif : <code>${esc(patterns().join(', '))}</code> (dans le nom de la famille ou de la sous-famille)\n`;
-  if (!rows.length) return out + '\n⚠️ Aucune famille ne correspond : réglez TELEGRAM_MECA_MATCH dans le fichier .env.';
-  rows.forEach((r) => { out += `\n• ${esc((r.famille || '').trim())} › ${esc((r.sous_famille || '').trim())} : ${r.nb} article(s)`; });
+  let out = head('🔎', 'Filtre « mécanique »'); let found = 0;
+  if (codes().length) {
+    const rows = await q(`select k.c as code, count(*) as nb from article ax inner join (values ${codes().map((c) => `('${c}')`).join(',')}) k(c) on (${NORM}) collate Latin1_General_CI_AI like '%-' + k.c + '-%' where ax.deleted = 0 group by k.c order by count(*) desc`);
+    const by = new Map(rows.map((r) => [String(r.code).toLowerCase(), r.nb])); found += rows.reduce((t, r) => t + Number(r.nb), 0);
+    out += `\n<b>Code article</b> (partie du milieu du code) : ${codes().length} repères\n` + codes().map((c) => `<code>${esc(c)}</code> ${by.get(c) || 0}`).join(' · ') + '\n';
+    const none0 = codes().filter((c) => !by.get(c)); if (none0.length) out += `\n⚠️ Aucun article pour : ${none0.map((c) => esc(c)).join(', ')}\n`;
+  }
+  if (patterns().length) {
+    const rows = await q(`select f.designation as famille, sf.designation as sous_famille, count(distinct tt.id_article) as nb
+      from famille f inner join sous_famille sf on sf.id_famille = f.id inner join tableau_article_sous_famille tt on tt.id_sous_famille = sf.id
+      where ${mecaOr()}
+      group by f.designation, sf.designation order by f.designation, sf.designation`);
+    found += rows.length; out += `\n<b>Famille / sous-famille</b> contenant <code>${esc(patterns().join(', '))}</code>`;
+    rows.forEach((r) => { out += `\n• ${esc((r.famille || '').trim())} › ${esc((r.sous_famille || '').trim())} : ${r.nb} article(s)`; });
+  }
+  if (!found) {
+    const all = await q(`select top 40 f.designation as famille, count(distinct tt.id_article) as nb from famille f inner join sous_famille sf on sf.id_famille = f.id inner join tableau_article_sous_famille tt on tt.id_sous_famille = sf.id group by f.designation order by count(distinct tt.id_article) desc`);
+    out += '\n⚠️ <b>Rien ne correspond.</b> Réglez TELEGRAM_MECA_CODES (repères du code article) ou TELEGRAM_MECA_MATCH (mot du nom de famille) dans le fichier .env, puis redémarrez le serveur. Familles existantes :\n' + all.map((r) => `\n• ${esc((r.famille || '').trim())} : ${r.nb} article(s)`).join('');
+  }
   return out;
 }
 
@@ -304,11 +349,11 @@ async function baseline() {
 // Announce the documents whose id is above the last one seen. A document whose lines are not saved yet (the desktop saves the header, then the lines)
 // is waited for up to 10 minutes. `seen.max` only moves up as far as everything below it has been dealt with.
 const waiting = new Map();
-async function news(kind, table, fetchRows, format) {
+async function news(kind, table, fetchRows, format, extra) {
   const st = loadState(); const out = [];
   if (!st.seen[kind]) { st.seen[kind] = { max: Number((await q(MAXI(table)))[0].m) || 0, above: [] }; saveState(); return out; }
   const s = st.seen[kind];
-  const ids = (await q(`select top 200 id from ${table} where id > @m order by id`, { m: s.max })).map((r) => r.id);
+  const ids = (await q(`select top 200 id from ${table} where id > @m${extra ? ' and ' + extra : ''} order by id`, { m: s.max })).map((r) => r.id);
   if (!ids.length) return out;
   const rows = await fetchRows(ids);
   const byId = new Map(); rows.forEach((r) => { if (!byId.has(r.id)) byId.set(r.id, []); byId.get(r.id).push(r); });
@@ -336,14 +381,14 @@ async function pollNews() {
   msgs.push(...tag('rec')(await news('rec', 'reception', mecaLines('reception', 'reception_article', 'id_reception', 'isnull(h.date_reel, h.date_reception) as d, h.heure_reception, f.nom as fournisseur, c.n_commande, a.code_article, a.designation, l.qt_recu, l.qt_mauvais_etat'),
     (id, ls) => { const r = ls[0]; return `📥 <b>Nouvelle réception mécanique n° ${id}</b>\n<i>${fmtD(r.d)} ${fmtT(r.heure_reception)}${r.fournisseur ? ' · ' + esc(r.fournisseur) : ''}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); })));
   msgs.push(...tag('of')(await news('of', 'atelier_creer', async (ids) => q(`select a.id, a.n_of, a.quantite, a.date_prevu, a.etat, art.designation, art.code_article from atelier_creer a left join article art on art.id = a.id_article where a.id in (${ids.join(',')})`),
-    (id, [r]) => `📋 <b>Nouvel OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))} <code>${esc(r.code_article || '')}</code>\n  Quantité <b>${n2(r.quantite)}</b>${r.date_prevu ? ' · prévu le ' + fmtD(r.date_prevu) : ''}`)));
+    (id, [r]) => `📋 <b>Nouvel OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))} <code>${esc(r.code_article || '')}</code>\n  Quantité <b>${n2(r.quantite)}</b>${r.date_prevu ? ' · prévu le ' + fmtD(r.date_prevu) : ''}`, "isnull(date_consultation, date_prevu) >= cast(@ofFrom as date)")));
   msgs.push(...tag('ofr')(await news('ofr', 'atelier_reception', async (ids) => q(`select r.id, r.id_atelier, r.qt_recu, r.date_reception, a.n_of, a.quantite, isnull(a.etat, '') as etat, art.designation, (select sum(qt_recu) from atelier_reception where id_atelier = a.id) as total from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier left join article art on art.id = a.id_article where r.id in (${ids.join(',')})`),
-    (id, [r]) => touched.add(r.id_atelier) && `✅ <b>Réception sur l'OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))}\n  +<b>${n2(r.qt_recu)}</b> reçu(s) · total ${n2(r.total)} / ${n2(r.quantite)} · <b>${esc(r.etat || '—')}</b>`)));
+    (id, [r]) => touched.add(r.id_atelier) && `✅ <b>Réception sur l'OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))}\n  +<b>${n2(r.qt_recu)}</b> reçu(s) · total ${n2(r.total)} / ${n2(r.quantite)} · <b>${esc(r.etat || '—')}</b>`, "id_atelier in (select a.id from atelier_creer a where " + OF_RANGE + ")")));
   msgs.push(...tag('brm')(await news('brm', 'brm', async (ids) => q(`select h.id, h.date_retour, a.code_article, a.designation, l.quantite from brm h inner join brm_article l on l.id_brm = h.id inner join article a on a.id = l.id_article where h.id in (${ids.join(',')}) and ${meca('l.id_article')} and l.quantite <> 0 order by h.id`),
     (id, ls) => `↩️ <b>Nouveau retour magasin mécanique (BRM) n° ${id}</b>\n<i>${fmtD(ls[0].date_retour)}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''))));
   // an OF changes état (without a réception being entered through the bot's own "réception" message above)
   const st = loadState(); const known = st.ofEtat || null;
-  const cur = await q(`select a.id, a.n_of, isnull(a.etat, '') as etat, a.quantite, art.designation, isnull((select sum(qt_recu) from atelier_reception where id_atelier = a.id), 0) as recu from atelier_creer a left join article art on art.id = a.id_article where isnull(a.etat, '') <> 'Soldé'${known && Object.keys(known).length ? ` or a.id in (${Object.keys(known).map(Number).filter(Number.isInteger).slice(0, 2000).join(',')})` : ''}`);
+  const cur = await q(`select a.id, a.n_of, isnull(a.etat, '') as etat, a.quantite, art.designation, isnull((select sum(qt_recu) from atelier_reception where id_atelier = a.id), 0) as recu from atelier_creer a left join article art on art.id = a.id_article where (isnull(a.etat, '') <> 'Soldé'${known && Object.keys(known).length ? ` or a.id in (${Object.keys(known).map(Number).filter(Number.isInteger).slice(0, 2000).join(',')})` : ''}) and ${OF_RANGE}`);
   const next = {};
   cur.forEach((r) => {
     next[r.id] = r.etat;
