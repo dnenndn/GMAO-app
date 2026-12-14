@@ -12,13 +12,13 @@ const LEVELS = (process.env.SPEND_ALERT_PCT || '80,100').split(',').map(Number).
 const FORECAST_PCT = Number(process.env.SPEND_FORECAST_PCT || 120), FORECAST_FROM_DAY = Number(process.env.SPEND_FORECAST_FROM_DAY || 10);
 
 // Spending so far this month against last month (same day, and the whole month), the 3 previous months and a straight-line projection.
-async function pace(pool, now = new Date(), source = 'livraisons') {
+async function pace(pool, now = new Date(), source = 'livraisons', bl = 'tous') {
   const y = now.getUTCFullYear(), m = now.getUTCMonth(), day = now.getUTCDate(), dim = daysIn(y, m);
   const today = utc(y, m, day), first3 = utc(y, m - 3, 1);
   const pm = utc(y, m - 1, 1), pdim = daysIn(pm.getUTCFullYear(), pm.getUTCMonth()), prevSameTo = utc(pm.getUTCFullYear(), pm.getUTCMonth(), Math.min(day, pdim));
   const [wide, same] = await Promise.all([
-    A().depensesData(pool, { from: first3, to: today, source, niveau: 'general' }, false),
-    A().depensesData(pool, { from: pm, to: prevSameTo, source, niveau: 'general' }, false)]);
+    A().depensesData(pool, { from: first3, to: today, source, niveau: 'general', bl }, false),
+    A().depensesData(pool, { from: pm, to: prevSameTo, source, niveau: 'general', bl }, false)]);
   const n = wide.months.length;                       // 4: three full months then this month so far
   const scope = (key, label, w, s) => {
     const at = (arr, i) => ({ ht: r3(arr.ht[i]), ttc: r3(arr.ttc[i]) });

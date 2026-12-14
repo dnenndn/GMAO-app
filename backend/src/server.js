@@ -128,4 +128,5 @@ app.listen(port, () => {
   startFuelAlerts();
   startDailyAlerts();
   require('./gaz').start();
+  require('./telegramBot').start();
 });

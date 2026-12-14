@@ -23,7 +23,8 @@
   .chart .grid { stroke:var(--grid) } .chart .axis { stroke:var(--line) } .chart .hit { fill:transparent; cursor:default } .chart .sel { stroke:var(--ink); stroke-width:1.5 }
   .tip { position:absolute; pointer-events:none; background:var(--panel); border:1px solid var(--line); box-shadow:0 4px 14px rgba(0,0,0,.15); border-radius:6px; padding:6px 9px; font-size:12px; white-space:nowrap; z-index:2; font-variant-numeric:tabular-nums }
   .tip b { display:block; margin-bottom:2px }
-  .tw { overflow-x:auto } table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums }
+  .tw { overflow:auto; max-height:75vh; -webkit-overflow-scrolling:touch } table { width:100%; min-width:max-content; border-collapse:collapse; font-variant-numeric:tabular-nums }
+  .tw th:first-child,.tw td:first-child { position:sticky; left:0; z-index:1; background:var(--panel); box-shadow:1px 0 0 var(--line) } .tw th { position:sticky; top:0; z-index:2; background:var(--panel) } .tw th:first-child { z-index:4 }
   th,td { padding:6px 9px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap } th { font-size:12px; color:var(--mute); font-weight:600 } th:nth-child(-n+2),td:nth-child(-n+2) { text-align:left }
   .gt th { text-align:center } .gt th.l, .gt td.l { text-align:left } .gt th.grp { border-left:1px solid var(--line) } .gt td.sep { border-left:1px solid var(--line) }
   .gt td.ko { color:var(--bad); font-weight:600 } .gt tr.ok td.st { color:var(--good) } .gt tr.ko td.st { color:var(--bad); font-weight:600 } .gt tr.abs td { color:var(--warn) }

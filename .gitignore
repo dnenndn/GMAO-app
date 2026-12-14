@@ -3,3 +3,4 @@ backend/.env
 backend/logs/
 node_modules/
 node-path.txt
+backend/telegram-state.json

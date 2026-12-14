@@ -144,6 +144,8 @@ router.get('/factures', async (req, res) => {
 // unlike the desktop joins which repeat an article with several units/sous-familles.
 // Consommation = BSM lines (qt x prix_ht); gasoil consumption = engin_sortie_carburant.
 const SOURCES = ['commandes', 'livraisons', 'factures'];
+// Delivery notes (BL) as the desktop's Flux d'achat shows them: invoiced (bon_livraison.statut = 1), not invoiced (0), or both (their sum = Total BL).
+const BL_MODES = ['tous', 'facture', 'non_facture'];
 const FAMILLE_LUBRIFIANT = (process.env.ACHAT_FAMILLES_LUBRIFIANT || 'LUBRIFIANT').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
 const FAMILLES_HORS_PR = (process.env.ACHAT_FAMILLES_HORS_PR || '').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
 const FUEL_JOIN = 'left join (select distinct id_carburant from engin_parc_liaison_carburant where id_carburant is not null) fu on fu.id_carburant = a.id';
@@ -174,13 +176,13 @@ function achatSql(source, byMonth = false) {
     inner join article a on a.id = x.id_article ${FAM_OF}
     group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
   if (source === 'livraisons') return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS}, x.facture,
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(a.tva, 0) / 100.0)) as ttc
-    from (select la.qt, la.prix_ht, la.remise, la.id_article${M('bl.date_reel')}
+    from (select la.qt, la.prix_ht, la.remise, la.id_article, case when bl.statut = 1 then 1 else 0 end as facture${M('bl.date_reel')}
           from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id
           where bl.date_reel between @d1 and @d2) x
     inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
+    group by f.id, f.designation, ${FUEL_FLAG}${MS}, x.facture`;
   return `
     select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(x.tva, 0) / 100.0)) as ttc
@@ -369,7 +371,7 @@ async function feuillardQty(r, months, niveau) {
   return [...rows.values()].map((x) => ({ ...x, qte: x.qte.map(r3), total: r3(x.qte.reduce((a, b) => a + b, 0)) }));
 }
 // Spendings month by month (used by the PC page and by the spending alerts). from / to are Dates.
-async function depensesData(pool, { from, to, source, niveau }, withFeuillard = true) {
+async function depensesData(pool, { from, to, source, niveau, bl = 'tous' }, withFeuillard = true) {
   const r = { from, to };
     const months = monthsBetween(from, to); const idx = new Map(months.map((m, i) => [m, i]));
     const [ach, conso, fuel] = await Promise.all([rq2(pool, r).query(achatSql(source, true)), niveau === 'general' ? rq2(pool, r).query(consoSql(true)) : { recordset: [] },
@@ -377,13 +379,17 @@ async function depensesData(pool, { from, to, source, niveau }, withFeuillard = 
     const line = (key, label, kind) => ({ key, label, kind, ht: months.map(() => 0), ttc: months.map(() => 0) });
     const put = (ln, mois, ht, ttc) => { const i = idx.get(String(mois || '').trim()); if (!ln || i == null) return; ln.ht[i] += Number(ht || 0); ln.ttc[i] += Number(ttc || 0); };
     const rows = new Map();
+    // BL split (only for the deliveries base): the same purchase lines as TOTAL ACHATS, split on bon_livraison.statut
+    const split = source === 'livraisons' ? { non_facture: line('bl:non_facture', 'BL non facturés', 'bl'), facture: line('bl:facture', 'BL facturés', 'bl') } : null;
+    const keep = (x) => bl === 'tous' || source !== 'livraisons' || (bl === 'facture') === (Number(x.facture) === 1);
+    const toSplit = (x) => { if (split) put(split[Number(x.facture) === 1 ? 'facture' : 'non_facture'], x.mois, x.ht, x.ttc); };
     if (niveau === 'general') {
       for (const [k, label] of CATS) { rows.set(`${k}:achat`, line(`${k}:achat`, label, 'achat')); rows.set(`${k}:conso`, line(`${k}:conso`, label, 'conso')); }
-      for (const x of ach.recordset) { const c = categoryOf(x); if (c) put(rows.get(`${c}:achat`), x.mois, x.ht, x.ttc); }
+      for (const x of ach.recordset) { const c = categoryOf(x); if (c) { toSplit(x); if (keep(x)) put(rows.get(`${c}:achat`), x.mois, x.ht, x.ttc); } }
       for (const x of conso.recordset) { const c = categoryOf({ ...x, fuel: 0 }); if (c) put(rows.get(`${c}:conso`), x.mois, x.ht, x.ttc); }
       for (const x of fuel.recordset) put(rows.get('gasoil:conso'), x.mois, x.ht, x.ttc);
     } else {
-      for (const x of ach.recordset) { const label = x.fuel ? 'GASOIL' : famName(x); if (!rows.has(label)) rows.set(label, line(label, label, 'achat')); put(rows.get(label), x.mois, x.ht, x.ttc); }
+      for (const x of ach.recordset) { toSplit(x); if (!keep(x)) continue; const label = x.fuel ? 'GASOIL' : famName(x); if (!rows.has(label)) rows.set(label, line(label, label, 'achat')); put(rows.get(label), x.mois, x.ht, x.ttc); }
     }
     const done = (ln) => ({ ...ln, ht: ln.ht.map(r3), ttc: ln.ttc.map(r3), total_ht: r3(ln.ht.reduce((a, b) => a + b, 0)), total_ttc: r3(ln.ttc.reduce((a, b) => a + b, 0)) });
     let out = [...rows.values()].map(done);
@@ -392,12 +398,21 @@ async function depensesData(pool, { from, to, source, niveau }, withFeuillard = 
     const totaux = niveau === 'general' ? [total('achat', 'achat'), total('conso', 'conso')] : [total('achat', 'achat')];
     let feuillard = null, feuillard_error = null;
     if (withFeuillard) try { feuillard = await feuillardQty(r, months, niveau); } catch (e) { console.error('achats depenses feuillard error:', e.message); feuillard_error = 'Base feuillard inaccessible.'; }
-  return { from: iso(from), to: iso(to), source, niveau, months, rows: out, totaux, feuillard, feuillard_error };
+  let bl_split = null;
+  if (split) {
+    const d2 = (ln) => done(ln); const nf = d2(split.non_facture), fa = d2(split.facture);
+    const tot = { key: 'bl:tous', label: 'Total BL', kind: 'bl', ht: months.map((_, i) => r3(nf.ht[i] + fa.ht[i])), ttc: months.map((_, i) => r3(nf.ttc[i] + fa.ttc[i])) };
+    tot.total_ht = r3(nf.total_ht + fa.total_ht); tot.total_ttc = r3(nf.total_ttc + fa.total_ttc);
+    bl_split = { rows: [nf, fa, tot] };
+  }
+  return { from: iso(from), to: iso(to), source, niveau, bl, months, rows: out, totaux, bl_split, feuillard, feuillard_error };
 }
 async function depenses(req, res) {
   const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
   if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
   if (!['general', 'famille'].includes(niveau)) return res.status(400).json({ error: 'Niveau invalide.' });
+  const bl = req.query.bl || 'tous';
+  if (!BL_MODES.includes(bl)) return res.status(400).json({ error: 'Filtre BL invalide (tous, facture, non_facture).' });
   const today = todayUtc();
   const from = req.query.from ? parseDate(req.query.from) : new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
   const to = req.query.to ? parseDate(req.query.to) : today;
@@ -406,7 +421,7 @@ async function depenses(req, res) {
   if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
   try {
     const pool = await getPool();
-    res.json(await depensesData(pool, { from, to, source, niveau }));
+    res.json(await depensesData(pool, { from, to, source, niveau, bl }));
   } catch (err) {
     console.error('achats depenses error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });
@@ -416,7 +431,9 @@ router.get('/depenses', depenses);
 async function pace(req, res) {
   const source = req.query.source || 'livraisons';
   if (!SOURCES.includes(source)) return res.status(400).json({ error: 'Source invalide.' });
-  try { res.json(await require('../spend').pace(await getPool(), new Date(), source)); }
+  const bl = req.query.bl || 'tous';
+  if (!BL_MODES.includes(bl)) return res.status(400).json({ error: 'Filtre BL invalide (tous, facture, non_facture).' });
+  try { res.json(await require('../spend').pace(await getPool(), new Date(), source, bl)); }
   catch (err) { console.error('achats pace error:', err); res.status(500).json({ error: 'Erreur serveur.' }); }
 }
 async function prix(req, res) {

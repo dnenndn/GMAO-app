@@ -47,7 +47,7 @@ function getJson(url, ms = 15000) {
 }
 
 function jsonFileFor(p) {
-  let st; try { st = fs.statSync(p); } catch (e) { throw new Error('dossier ou fichier introuvable'); }
+  let st; try { st = fs.statSync(p); } catch (e) { throw new Error(`dossier inaccessible pour le serveur (${e.code || e.message}) : ${p}`); }
   if (st.isDirectory()) {
     const f = fs.readdirSync(p).filter((n) => /^gas_.*_data\.json$/i.test(n));
     if (!f.length) throw new Error('aucun fichier gas_*_data.json dans ce dossier');
