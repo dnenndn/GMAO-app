@@ -20,7 +20,7 @@ const api_base = () => env('TELEGRAM_API', 'https://api.telegram.org');
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
-const codes = () => [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
+const codes = () => /^\s*(off|none|aucun|-)\s*$/i.test(String(env('TELEGRAM_MECA_CODES', ''))) ? [] : [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
 const NORM = "'-' + replace(replace(replace(replace(ax.code_article, '/', '-'), '.', '-'), ' ', '-'), '_', '-') + '-'";   // MEC.ROUL/01 -> -MEC-ROUL-01-
 const codeOr = () => codes().map((c) => `(${NORM}) collate Latin1_General_CI_AI like '%-${c}-%'`).join(' or ');
 const patterns = () => String(env('TELEGRAM_MECA_MATCH', '')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
@@ -454,4 +454,4 @@ async function start() {
 }
 function stop() { running = false; if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, _t: { onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
+module.exports = { start, stop, _t: { meca, codes, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
