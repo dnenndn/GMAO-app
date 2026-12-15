@@ -88,7 +88,7 @@ async function api(method, body, timeoutMs = 35000) {
   }
   throw last;
 }
-const MENU = { keyboard: [['📋 OF', '⏰ OF en retard'], ['🔧 BSM mécanique', '📦 Sorties magasin'], ['📥 Réceptions', '📊 Résumé du jour'], ['🔔 Notifications', '🔎 Filtre mécanique'], ['ℹ️ Aide']], resize_keyboard: true, is_persistent: true };
+const MENU = { keyboard: [['📋 OF', '📊 Résumé du jour'], ['🔧 BSM mécanique', '📦 Sorties magasin'], ['📥 Réceptions', '🔔 Notifications'], ['🔎 Filtre mécanique', 'ℹ️ Aide']], resize_keyboard: true, is_persistent: true };
 const periodKb = (cmd, cur) => ({ inline_keyboard: [Object.entries(PERIODS).map(([k, l]) => ({ text: (k === cur ? '• ' : '') + l, callback_data: `p:${cmd}:${k}` }))] });
 const OF_MODES = [['open', 'En cours'], ['late', 'En retard'], ['partial', 'Partiellement soldés'], ['done', 'Soldés (30 j)'], ['other', 'Autres états'], ['all', 'Tous']];
 const ofKb = (cur) => ({ inline_keyboard: [0, 2, 4].map((i) => OF_MODES.slice(i, i + 2).map(([k, l]) => ({ text: (k === cur ? '• ' : '') + l, callback_data: `o:${k}` }))) });
@@ -140,7 +140,7 @@ function setNotif(chat, k) {
 
 // ---------- data -> text
 const head = (icon, title, sub) => `${icon} <b>${esc(title)}</b>${sub ? '\n<i>' + esc(sub) + '</i>' : ''}\n`;
-const none = '\nAucune donnée sur la période.';
+const none = '\nRien de nouveau pour le moment.';
 const mecaOr = () => patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ') || '1 = 0';
 // an empty list is only normal if the "mécanique" filter does match some articles: say so when it matches none
 async function emptyHint() {
@@ -155,8 +155,8 @@ async function bsmText(p) {
       a.code_article, a.designation, ba.quantite
     from bsm b inner join bsm_article ba on ba.id_bsm = b.id inner join article a on a.id = ba.id_article
     left join utilisateur u on u.id = b.createur left join intervenant i on i.id = b.id_receptionniste
-    where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}
-    order by b.id desc`, { from: p.from, to: p.to });
+    where b.id > cast(@since as int) and ba.quantite <> 0 and ${meca('ba.id_article')}
+    order by b.id desc`, { since: p.since });
   const by = new Map(); rows.forEach((r) => { if (!by.has(r.id)) by.set(r.id, { r, lines: [] }); by.get(r.id).lines.push(r); });
   let out = head('🔧', 'BSM mécanique', p.label) + `\n<b>${by.size}</b> BSM · <b>${rows.length}</b> ligne(s)\n`;
   if (!by.size) return out + none + await emptyHint();
@@ -172,11 +172,11 @@ async function bsmText(p) {
 async function sortiesText(p) {
   const rows = await q(`select top 15 a.code_article, a.designation, sum(ba.quantite) as qt, count(distinct b.id) as nb, sum(ba.quantite * isnull(a.prix_ht, 0)) as valeur
     from bsm_article ba inner join bsm b on b.id = ba.id_bsm inner join article a on a.id = ba.id_article
-    where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}
-    group by a.code_article, a.designation order by sum(ba.quantite) desc`, { from: p.from, to: p.to });
+    where b.id > cast(@since as int) and ba.quantite <> 0 and ${meca('ba.id_article')}
+    group by a.code_article, a.designation order by sum(ba.quantite) desc`, { since: p.since });
   const tot = (await q(`select count(distinct b.id) as nb, count(distinct ba.id_article) as arts, sum(ba.quantite * isnull(a.prix_ht, 0)) as valeur
     from bsm_article ba inner join bsm b on b.id = ba.id_bsm inner join article a on a.id = ba.id_article
-    where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}`, { from: p.from, to: p.to }))[0] || {};
+    where b.id > cast(@since as int) and ba.quantite <> 0 and ${meca('ba.id_article')}`, { since: p.since }))[0] || {};
   let out = head('📦', 'Sorties magasin mécanique', p.label) + `\n<b>${tot.nb || 0}</b> BSM · <b>${tot.arts || 0}</b> article(s) sorti(s)`;
   if (showValues()) out += ` · valeur <b>${m3(tot.valeur)}</b> TND HT`;
   out += '\n';
@@ -191,8 +191,8 @@ async function receptionsText(p) {
       a.code_article, a.designation, ra.qt_recu, ra.qt_bon_etat, ra.qt_mauvais_etat
     from reception r inner join reception_article ra on ra.id_reception = r.id inner join article a on a.id = ra.id_article
     left join commande c on c.id = ra.id_commande left join fournisseur f on f.id = c.id_fournisseur
-    where isnull(r.date_reel, r.date_reception) between cast(@from as date) and cast(@to as date) and ${meca('ra.id_article')}
-    order by r.id desc`, { from: p.from, to: p.to });
+    where r.id > cast(@since as int) and ${meca('ra.id_article')}
+    order by r.id desc`, { since: p.since });
   const by = new Map(); rows.forEach((r) => { if (!by.has(r.id)) by.set(r.id, { r, lines: [] }); by.get(r.id).lines.push(r); });
   let out = head('📥', 'Réceptions mécaniques', p.label) + `\n<b>${by.size}</b> réception(s) · <b>${rows.length}</b> ligne(s)\n`;
   if (!by.size) return out + none + await emptyHint();
@@ -270,13 +270,9 @@ const HELP = `ℹ️ <b>Bot Magasin / Atelier</b>
 
 Tout se fait avec les boutons du menu en bas de l'écran.
 
-📋 <b>OF</b> : ordres de fabrication. Boutons sous la liste : en cours, en retard, partiellement soldés, soldés, autres états, tous.
-⏰ <b>OF en retard</b> : OF dont la date prévue est dépassée.
-🔧 <b>BSM mécanique</b> : bons de sortie matière.
-📦 <b>Sorties magasin</b> : articles mécaniques les plus sortis.
-📥 <b>Réceptions</b> : réceptions mécaniques.
+📋 <b>OF</b> : ordres de fabrication (depuis le 01/01/2026). Boutons sous la liste : en cours, en retard, partiellement soldés, soldés, autres états, tous.
+🔧 <b>BSM mécanique</b>, 📦 <b>Sorties magasin</b>, 📥 <b>Réceptions</b> : uniquement ce qui est nouveau depuis le lancement du bot. Chaque nouveauté arrive aussi toute seule en notification.
 📊 <b>Résumé du jour</b> : l'essentiel de la journée.
-Sous chaque résultat, choisissez la période : aujourd'hui, hier, 7 jours, ce mois.
 
 🔔 <b>Notifications</b> : choisissez les messages automatiques à recevoir (nouveau BSM, nouvelle réception, retour magasin, nouvel OF, réception d'OF, changement d'état d'OF, résumé quotidien).
 🔎 <b>Filtre mécanique</b> : ce que « mécanique » recouvre.
@@ -284,10 +280,18 @@ Sous chaque résultat, choisissez la période : aujourd'hui, hier, 7 jours, ce m
 Si le menu a disparu, envoyez n'importe quel message : il revient.`;
 
 // ---------- commands
-const TEXT_CMD = { '📋 OF': 'of', '📋 OF en cours': 'of', '🔎 Filtre mécanique': 'filtre', '⏰ OF en retard': 'retard', '🔧 BSM mécanique': 'bsm', '📦 Sorties magasin': 'sorties', '📥 Réceptions': 'receptions', '📊 Résumé du jour': 'resume', '🔔 Notifications': 'alertes', '🔔 Alertes': 'alertes', 'ℹ️ Aide': 'aide' };
-const PERIOD_CMDS = { bsm: bsmText, sorties: sortiesText, receptions: receptionsText, resume: resumeText };
+const TEXT_CMD = { '📋 OF': 'of', '📋 OF en cours': 'of', '🔎 Filtre mécanique': 'filtre', '🔧 BSM mécanique': 'bsm', '📦 Sorties magasin': 'sorties', '📥 Réceptions': 'receptions', '📊 Résumé du jour': 'resume', '🔔 Notifications': 'alertes', '🔔 Alertes': 'alertes', 'ℹ️ Aide': 'aide' };
+const PERIOD_CMDS = { resume: resumeText };
+// BSM / sorties / réceptions: only what is new since the bot was launched (the notifications announce them as they come)
+const SINCE_CMDS = { bsm: [bsmText, 'bsm'], sorties: [sortiesText, 'bsm'], receptions: [receptionsText, 'rec'] };
+const refreshKb = (cmd) => ({ inline_keyboard: [[{ text: '🔄 Actualiser', callback_data: `p:${cmd}:r` }]] });
+async function sinceInfo(kind) {
+  await baseline(); const l = loadState().launch; const d = new Date(l.at);
+  return { since: l[kind], label: `depuis le lancement du bot (${fmtD(iso(d))} ${pad(d.getHours())}:${pad(d.getMinutes())})` };
+}
 
 async function render(cmd, arg) {
+  if (SINCE_CMDS[cmd]) { const [fn, kind] = SINCE_CMDS[cmd]; return { text: await fn(await sinceInfo(kind)), kb: refreshKb(cmd) }; }
   if (PERIOD_CMDS[cmd]) { const k = PERIODS[arg] ? arg : 'today'; return { text: await PERIOD_CMDS[cmd](period(k)), kb: periodKb(cmd, k) }; }
   if (cmd === 'of' || cmd === 'retard') { const m = cmd === 'retard' ? 'late' : (OF_MODES.some(([k]) => k === arg) ? arg : 'open'); return { text: await ofText(m), kb: ofKb(m) }; }
   if (cmd === 'filtre') return { text: await filtreText() };
@@ -341,9 +345,11 @@ async function onUpdate(u) {
 // ---------- automatic messages
 const MAXI = (table) => `select isnull(max(id), 0) as m from ${table}`;
 async function baseline() {
-  const st = loadState(); if (st.seen) return;
+  const st = loadState();
+  if (st.seen) { if (!st.launch) { st.launch = { at: new Date().toISOString(), bsm: st.seen.bsm.max, rec: st.seen.rec.max }; saveState(); } return; }
   const m = async (tb) => Number((await q(MAXI(tb)))[0].m) || 0;
   st.seen = { bsm: { max: await m('bsm'), above: [] }, rec: { max: await m('reception'), above: [] }, of: { max: await m('atelier_creer'), above: [] }, ofr: { max: await m('atelier_reception'), above: [] } };
+  st.launch = st.launch || { at: new Date().toISOString(), bsm: st.seen.bsm.max, rec: st.seen.rec.max };
   saveState();
 }
 // Announce the documents whose id is above the last one seen. A document whose lines are not saved yet (the desktop saves the header, then the lines)
