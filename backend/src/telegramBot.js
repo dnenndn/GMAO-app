@@ -26,8 +26,8 @@ const codeOr = () => codes().map((c) => `(${NORM}) collate Latin1_General_CI_AI 
 const patterns = () => String(env('TELEGRAM_MECA_MATCH', '')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
 const pollMs = () => Math.max(10, Number(env('TELEGRAM_POLL_SEC', 60))) * 1000;
 const showValues = () => /^(1|true|oui|yes)$/i.test(env('TELEGRAM_SHOW_VALUES', ''));
-const ofFrom = () => (/^\d{4}-\d{2}-\d{2}$/.test(env('TELEGRAM_OF_FROM', '')) ? env('TELEGRAM_OF_FROM', '') : '2026-01-01');
-const OF_RANGE = 'isnull(a.date_consultation, a.date_prevu) >= cast(@ofFrom as date)';   // only the OF created on / after TELEGRAM_OF_FROM (2026-01-01)
+const ofFrom = () => (/^\d{4}-\d{2}-\d{2}$/.test(env('TELEGRAM_OF_FROM', '')) ? env('TELEGRAM_OF_FROM', '') : '2026-05-01');
+const OF_RANGE = 'isnull(a.date_consultation, a.date_prevu) >= cast(@ofFrom as date)';   // only the OF created on / after TELEGRAM_OF_FROM (2026-05-01)
 const stateFile = () => env('TELEGRAM_STATE_FILE', path.join(__dirname, '..', 'telegram-state.json'));
 
 // ---------- small helpers
@@ -270,7 +270,7 @@ const HELP = `ℹ️ <b>Bot Magasin / Atelier</b>
 
 Tout se fait avec les boutons du menu en bas de l'écran.
 
-📋 <b>OF</b> : ordres de fabrication (depuis le 01/01/2026). Boutons sous la liste : en cours, en retard, partiellement soldés, soldés, autres états, tous.
+📋 <b>OF</b> : ordres de fabrication (depuis le {OF_FROM}). Boutons sous la liste : en cours, en retard, partiellement soldés, soldés, autres états, tous.
 🔧 <b>BSM mécanique</b> : bons de sortie matière.
 📦 <b>Sorties magasin</b> : articles mécaniques les plus sortis.
 📥 <b>Réceptions</b> : réceptions mécaniques.
@@ -294,7 +294,7 @@ async function render(cmd, arg) {
 }
 
 async function handleCommand(chat, cmd, msgId, arg) {
-  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, HELP, MENU);
+  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, HELP.replace('{OF_FROM}', fmtD(ofFrom())), MENU);
   if (cmd === 'alertes' || cmd === 'notifications') {
     if (arg === 'on') setNotif(chat, 'all'); else if (arg === 'off') setNotif(chat, 'none');
     const pn = notifPanel(chat); if (msgId) return edit(chat, msgId, pn.text, pn.kb);
