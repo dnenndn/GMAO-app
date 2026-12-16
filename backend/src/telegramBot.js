@@ -20,7 +20,23 @@ const api_base = () => env('TELEGRAM_API', 'https://api.telegram.org');
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
-const codes = () => /^\s*(off|none|aucun|-)\s*$/i.test(String(env('TELEGRAM_MECA_CODES', ''))) ? [] : [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
+// Exact names of the "mécanique" sous-familles, one per line in backend/meca-sousfamilles.txt (TELEGRAM_MECA_SOUSFAMILLES_FILE to move it)
+let sfCache = { file: '', mtime: 0, list: [] };
+function sousFamilles() {
+  const file = env('TELEGRAM_MECA_SOUSFAMILLES_FILE', path.join(__dirname, '..', 'meca-sousfamilles.txt'));
+  try {
+    const mt = fs.statSync(file).mtimeMs;
+    if (sfCache.file !== file || sfCache.mtime !== mt) {
+      const seen = new Set(); const list = [];
+      fs.readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l[0] !== '#').forEach((l) => { const k = l.toLowerCase(); if (!seen.has(k)) { seen.add(k); list.push(l); } });
+      sfCache = { file, mtime: mt, list: list.slice(0, 400) };
+    }
+    return sfCache.list;
+  } catch (e) { return []; }
+}
+const lit = (v) => "N'" + String(v).replace(/'/g, "''") + "'";
+// With a sous-famille list and no explicit TELEGRAM_MECA_CODES, the article-code rule is off (the list is the definition).
+const codes = () => (/^\s*(off|none|aucun|-)\s*$/i.test(String(env('TELEGRAM_MECA_CODES', ''))) || (env('TELEGRAM_MECA_CODES', '') === '' && sousFamilles().length)) ? [] : [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
 const NORM = "'-' + replace(replace(replace(replace(ax.code_article, '/', '-'), '.', '-'), ' ', '-'), '_', '-') + '-'";   // MEC.ROUL/01 -> -MEC-ROUL-01-
 const codeOr = () => codes().map((c) => `(${NORM}) collate Latin1_General_CI_AI like '%-${c}-%'`).join(' or ');
 const patterns = () => String(env('TELEGRAM_MECA_MATCH', '')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
@@ -54,6 +70,7 @@ function period(k) {
 function meca(col) {
   const parts = [];
   if (codes().length) parts.push(`exists (select 1 from article ax where ax.id = ${col} and (${codeOr()}))`);
+  if (sousFamilles().length) parts.push(`exists (select 1 from tableau_article_sous_famille ts inner join sous_famille sg on sg.id = ts.id_sous_famille where ts.id_article = ${col} and ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI in (${sousFamilles().map(lit).join(', ')}))`);
   if (patterns().length) {
     const ors = patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ');
     parts.push(`exists (select 1 from tableau_article_sous_famille tt inner join sous_famille sf on sf.id = tt.id_sous_famille inner join famille f on f.id = sf.id_famille where tt.id_article = ${col} and (${ors}))`);
@@ -250,6 +267,16 @@ async function filtreText() {
     const by = new Map(rows.map((r) => [String(r.code).toLowerCase(), r.nb])); found += rows.reduce((t, r) => t + Number(r.nb), 0);
     out += `\n<b>Code article</b> (partie du milieu du code) : ${codes().length} repères\n` + codes().map((c) => `<code>${esc(c)}</code> ${by.get(c) || 0}`).join(' · ') + '\n';
     const none0 = codes().filter((c) => !by.get(c)); if (none0.length) out += `\n⚠️ Aucun article pour : ${none0.map((c) => esc(c)).join(', ')}\n`;
+  }
+  if (sousFamilles().length) {
+    const rows = await q(`select k.n as nom, count(distinct ts.id_article) as nb from (values ${sousFamilles().map((n) => '(' + lit(n) + ')').join(',')}) k(n)
+      left join sous_famille sg on ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI = k.n collate Latin1_General_CI_AI
+      left join tableau_article_sous_famille ts on ts.id_sous_famille = sg.id group by k.n order by count(distinct ts.id_article) desc`);
+    const tot = rows.reduce((t, r) => t + Number(r.nb), 0); found += tot;
+    out += `\n<b>Sous-familles mécaniques</b> : ${sousFamilles().length} noms dans meca-sousfamilles.txt · <b>${tot}</b> article(s)\n`;
+    out += rows.filter((r) => Number(r.nb) > 0).slice(0, 25).map((r) => `• ${esc(t(r.nom, 40))} : ${r.nb}`).join('\n') + '\n';
+    const none0 = rows.filter((r) => !Number(r.nb)).map((r) => r.nom);
+    if (none0.length) out += `\n⚠️ Noms sans article (faute de frappe ou sous-famille vide) : ${none0.map((n) => esc(n)).join(' · ')}\n`;
   }
   if (patterns().length) {
     const rows = await q(`select f.designation as famille, sf.designation as sous_famille, count(distinct tt.id_article) as nb
@@ -454,4 +481,4 @@ async function start() {
 }
 function stop() { running = false; if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, _t: { meca, codes, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
+module.exports = { start, stop, _t: { meca, codes, sousFamilles, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
