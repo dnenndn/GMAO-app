@@ -152,8 +152,8 @@ const FAMILLES_HORS_PR = (process.env.ACHAT_FAMILLES_HORS_PR || '').split(',').m
 // Default: Fuel oil + GRAISSE + HUILE + Lubrifiants parc roulant (they are taken out of PIÈCES DE RECHANGE). Fuel linked to the engines stays in GASOIL.
 const LUB_NAMES = (process.env.ACHAT_LUBRIFIANT_NOMS || 'FUEL OIL,GRAISSE,HUILE,LUBRIFIANTS PARC ROULANT,LUBRIFIANT PARC ROULANT').split(',').map((x) => x.trim()).filter(Boolean);
 const LUB_LIST = (LUB_NAMES.length ? LUB_NAMES : ['']).map((n) => "N'" + n.replace(/'/g, "''") + "'").join(', ');
-const LUB_APPLY = `outer apply (select case when exists (select 1 from tableau_article_sous_famille tl inner join sous_famille sl on sl.id = tl.id_sous_famille left join famille fl on fl.id = sl.id_famille
-                 where tl.id_article = a.id and (ltrim(rtrim(sl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST}) or ltrim(rtrim(fl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST}))) then 1 else 0 end as lub) lu`;
+const LUB_APPLY = `left join (select distinct tl.id_article, 1 as lub from tableau_article_sous_famille tl inner join sous_famille sl on sl.id = tl.id_sous_famille left join famille fl on fl.id = sl.id_famille
+                 where ltrim(rtrim(sl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST}) or ltrim(rtrim(fl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST})) lu on lu.id_article = a.id`;
 const FUEL_JOIN = 'left join (select distinct id_carburant from engin_parc_liaison_carburant where id_carburant is not null) fu on fu.id_carburant = a.id';
 const FUEL_FLAG = 'case when fu.id_carburant is null then 0 else 1 end';
 const FAM_OF = `outer apply (select top 1 sf.id_famille from tableau_article_sous_famille t
