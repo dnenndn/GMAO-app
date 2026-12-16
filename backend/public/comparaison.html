@@ -229,15 +229,27 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
   function model() {
     const d = D.data; const out = []; if (!d) return out;
     const cells = (ln, b) => (D.view === 'mois' ? ln[b] : []);
+    const actBlocks = (b) => {
+      if (d.activites) {
+        out.push({ kind: 'sec', label: 'ACTIVITÉS (sous-traitance, HT sans TVA)' + (d.bl === 'facture' ? ' · BL facturés seulement' : d.bl === 'non_facture' ? ' · BL non facturés seulement' : '') });
+        d.activites.rows.forEach((r) => out.push({ kind: 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] }));
+        const t = d.activites.total; out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] });
+      }
+      if (d.general) {
+        out.push({ kind: 'sec', label: 'TOTAL GÉNÉRAL : achats + activités' });
+        d.general.rows.forEach((r, i) => out.push({ kind: i === d.general.rows.length - 1 ? 'tot' : 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] }));
+      }
+    };
     for (const b of bases()) {
       if (D.tax === 'both') out.push({ kind: 'base', label: BN[b] === 'TTC' ? 'Montants TTC (avec TVA)' : 'Montants HT (sans TVA)' });
       if (d.bl_split) { out.push({ kind: 'sec', label: 'BL (LIVRAISONS) : non facturés, facturés et total' }); d.bl_split.rows.forEach((r, i) => out.push({ kind: i === 2 ? 'tot' : 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] })); }
       if (d.niveau === 'general') {
         const sec = (title, kind, tot) => { out.push({ kind: 'sec', label: title }); d.rows.filter((r) => r.kind === kind).forEach((r) => out.push({ kind: 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] })); const t = d.totaux.find((x) => x.key === tot); out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] }); };
-        sec(d.bl === 'facture' ? 'ACHATS · BL facturés seulement' : d.bl === 'non_facture' ? 'ACHATS · BL non facturés seulement' : 'ACHATS', 'achat', 'achat'); sec('CONSOMMATION', 'conso', 'conso');
+        sec(d.bl === 'facture' ? 'ACHATS · BL facturés seulement' : d.bl === 'non_facture' ? 'ACHATS · BL non facturés seulement' : 'ACHATS', 'achat', 'achat'); actBlocks(b); sec('CONSOMMATION', 'conso', 'conso');
       } else {
         d.rows.forEach((r) => out.push({ kind: 'row', label: r.label, cells: cells(r, b), total: r['total_' + b] }));
         const t = d.totaux[0]; out.push({ kind: 'tot', label: t.label, cells: cells(t, b), total: t['total_' + b] });
+        actBlocks(b);
       }
     }
     if (d.feuillard && d.feuillard.length) {
@@ -264,7 +276,7 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
     $('dep-table').innerHTML = blocks.map((k) => k.heading ? `<h3>${esc(k.heading)}</h3>`
       : `<div class="tw blk"><table style="table-layout:fixed;width:max(100%,${TW}px);min-width:${TW}px">${grid}${head(k.title)}<tbody>${k.rows.map((r) => `<tr class="${r.kind === 'tot' ? 'tot' : ''}"><td>${esc(r.label)}</td>${r.cells.map((v) => `<td>${r.kind === 'qrow' ? qty(v) : money(v)}</td>`).join('')}<td class="tot">${r.kind === 'qrow' ? qty(r.total) : money(r.total)}</td></tr>`).join('')}</tbody></table></div>`).join('')
       || '<div class="note" style="text-align:center">Aucune dépense sur la période.</div>';
-    if (d.feuillard_error) $('dep-err').textContent = d.feuillard_error;
+    if (d.feuillard_error || d.activites_error) $('dep-err').textContent = [d.feuillard_error, d.activites_error].filter(Boolean).join(' ');
     $('dep-basis-note').textContent = (d.bl_split ? 'Bloc BL : un BL est facturé ou non facturé selon son état au bureau (comme « Flux d\'achat » du logiciel) ; Total BL = les deux. ' : '') + (D.tax === 'both' ? 'Deux blocs : TTC puis HT. ' : `Tous les montants sont en ${D.tax === 'ht' ? 'HT (sans TVA)' : 'TTC (avec TVA)'}. `)
       + "Achats = quantité × prix HT − remise ; TTC avec la TVA de chaque article (TVA de la facture pour la base Factures). Consommation = sorties magasin (BSM) au prix HT de l'article ; gasoil : sorties carburant des engins (montant TTC saisi au bureau, HT déduit avec la TVA du carburant). La période est coupée par mois civil : un mois commencé ou fini en cours de période est compté pour les jours choisis.";
   }
@@ -277,7 +289,7 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
     const cols = D.view === 'mois' ? d.months : [];
     const lines = [['Ligne'].concat(cols, ['Total'])];
     let sec = '';
-    model().forEach((r) => { if (r.kind === 'base') { lines.push([r.label]); sec = ''; } else if (r.kind === 'qsec') { sec = 'FEUILLARD (quantité)'; } else if (r.kind === 'sec') { sec = r.label.startsWith('ACHATS') ? 'ACHAT' : r.label.startsWith('BL') ? 'BL' : 'CONSOMMATION'; }
+    model().forEach((r) => { if (r.kind === 'base') { lines.push([r.label]); sec = ''; } else if (r.kind === 'qsec') { sec = 'FEUILLARD (quantité)'; } else if (r.kind === 'sec') { sec = r.label.startsWith('ACHATS') ? 'ACHAT' : r.label.startsWith('BL') ? 'BL' : r.label.startsWith('ACTIVIT') ? 'ACTIVITÉ' : r.label.startsWith('TOTAL GÉN') ? 'TOTAL' : 'CONSOMMATION'; }
       else lines.push([((r.kind === 'row' || r.kind === 'qrow') && sec ? sec + ' · ' : '') + r.label].concat(r.cells.map(num), [num(r.total)])); });
     const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
