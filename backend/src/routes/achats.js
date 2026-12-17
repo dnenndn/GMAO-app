@@ -148,6 +148,12 @@ const SOURCES = ['commandes', 'livraisons', 'factures'];
 const BL_MODES = ['tous', 'facture', 'non_facture'];
 const FAMILLE_LUBRIFIANT = (process.env.ACHAT_FAMILLES_LUBRIFIANT || 'LUBRIFIANT').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
 const FAMILLES_HORS_PR = (process.env.ACHAT_FAMILLES_HORS_PR || '').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
+// LUBRIFIANT = the articles of these sous-familles (or familles), by exact name (case / accents / spaces ignored), plus the famille(s) of ACHAT_FAMILLES_LUBRIFIANT.
+// Default: Fuel oil + GRAISSE + HUILE + Lubrifiants parc roulant (they are taken out of PIÈCES DE RECHANGE). Fuel linked to the engines stays in GASOIL.
+const LUB_NAMES = (process.env.ACHAT_LUBRIFIANT_NOMS || 'FUEL OIL,GRAISSE,HUILE,LUBRIFIANTS PARC ROULANT,LUBRIFIANT PARC ROULANT').split(',').map((x) => x.trim()).filter(Boolean);
+const LUB_LIST = (LUB_NAMES.length ? LUB_NAMES : ['']).map((n) => "N'" + n.replace(/'/g, "''") + "'").join(', ');
+const LUB_APPLY = `left join (select distinct tl.id_article, 1 as lub from tableau_article_sous_famille tl inner join sous_famille sl on sl.id = tl.id_sous_famille left join famille fl on fl.id = sl.id_famille
+                 where ltrim(rtrim(sl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST}) or ltrim(rtrim(fl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST})) lu on lu.id_article = a.id`;
 const FUEL_JOIN = 'left join (select distinct id_carburant from engin_parc_liaison_carburant where id_carburant is not null) fu on fu.id_carburant = a.id';
 const FUEL_FLAG = 'case when fu.id_carburant is null then 0 else 1 end';
 const FAM_OF = `outer apply (select top 1 sf.id_famille from tableau_article_sous_famille t
@@ -168,39 +174,57 @@ function achatSql(source, byMonth = false) {
   const MS = byMonth ? ', x.mois' : '';
   const net = '(x.qt * x.prix_ht * (1 - isnull(x.remise, 0) / 100.0))';
   if (source === 'commandes') return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel, lu.lub as lub${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(a.tva, 0) / 100.0)) as ttc
     from (select c.id as id_cmd, ca.qt_commande as qt, ca.prix_ht, ca.remise, da.id_article${M('c.date_signature')}
           from commande c inner join commande_article ca on ca.id_commande = c.id inner join da_article da on ca.id_da_article = da.id
           where c.statut <> 5 and c.date_signature between @d1 and @d2) x
-    inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
+    inner join article a on a.id = x.id_article ${FAM_OF} ${LUB_APPLY}
+    group by f.id, f.designation, ${FUEL_FLAG}, lu.lub${MS}`;
   if (source === 'livraisons') return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS}, x.facture,
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel, lu.lub as lub${MS}, x.facture,
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(a.tva, 0) / 100.0)) as ttc
     from (select la.qt, la.prix_ht, la.remise, la.id_article, case when bl.statut = 1 then 1 else 0 end as facture${M('bl.date_reel')}
           from bon_livraison bl inner join livraison_article la on la.id_livraison = bl.id
           where bl.date_reel between @d1 and @d2) x
-    inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}${MS}, x.facture`;
+    inner join article a on a.id = x.id_article ${FAM_OF} ${LUB_APPLY}
+    group by f.id, f.designation, ${FUEL_FLAG}, lu.lub${MS}, x.facture`;
   return `
-    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel${MS},
+    select f.id as id_famille, f.designation as famille, ${FUEL_FLAG} as fuel, lu.lub as lub${MS},
            sum(x.qt) as qte, sum(${net}) as ht, sum(${net} * (1 + isnull(x.tva, 0) / 100.0)) as ttc
     from (select la.qt, la.prix_ht, la.remise, la.id_article, fa.tva${M('fa.date_reel')}
           from facture fa inner join facture_livraison fl on fl.id_facture = fa.id inner join livraison_article la on la.id_livraison = fl.id_livraison
           where fa.date_reel between @d1 and @d2) x
-    inner join article a on a.id = x.id_article ${FAM_OF}
-    group by f.id, f.designation, ${FUEL_FLAG}${MS}`;
+    inner join article a on a.id = x.id_article ${FAM_OF} ${LUB_APPLY}
+    group by f.id, f.designation, ${FUEL_FLAG}, lu.lub${MS}`;
 }
 
 // Consumption = BSM lines. The BSM price is the article's HT price; TTC uses the article VAT (a.tva, in %).
 const consoSql = (byMonth = false) => `
-  select f.id as id_famille, f.designation as famille${byMonth ? ', convert(char(7), b.date_bsm, 126) as mois' : ''},
+  select f.id as id_famille, f.designation as famille, lu.lub as lub${byMonth ? ', convert(char(7), b.date_bsm, 126) as mois' : ''},
          sum(ba.quantite * ba.prix_ht) as ht, sum(ba.quantite * ba.prix_ht * (1 + isnull(a.tva, 0) / 100.0)) as ttc
   from bsm b inner join bsm_article ba on ba.id_bsm = b.id
-  inner join article a on a.id = ba.id_article ${FAM_OF}
+  inner join article a on a.id = ba.id_article ${FAM_OF} ${LUB_APPLY}
   where b.date_bsm between @d1 and @d2 and ba.quantite <> 0 and fu.id_carburant is null
-  group by f.id, f.designation${byMonth ? ', convert(char(7), b.date_bsm, 126)' : ''}`;
+  group by f.id, f.designation, lu.lub${byMonth ? ', convert(char(7), b.date_bsm, 126)' : ''}`;
+// Activités = sous-traitance, as in the desktop's Flux d'achat ("Activités" block): ds_* tables, HT only (no VAT is stored), one line per activité.
+// Commandes: statut not 0 / 5 on date_commande; BL: date_reel and ds_bon_livraison.statut (0 non facturé, 1 facturé); factures: ds_facture.date_reel.
+function activitesSql(source) {
+  const act = "isnull(nullif(ltrim(rtrim(ac.designation)), ''), '(Sans activité)')";
+  const ht = 'sum(ca.qt * ca.prix_ht * (1 - isnull(ca.remise, 0) / 100.0))';
+  const lh = 'sum(la.qt * la.prix_ht * (1 - isnull(la.remise, 0) / 100.0))';
+  if (source === 'commandes') return `select ${act} as activite, convert(char(7), c.date_commande, 126) as mois, 0 as facture, ${ht} as ht
+    from ds_commande c inner join ds_commande_article ca on ca.id_commande = c.id left join activite ac on ac.id = ca.id_activite
+    where c.statut <> 5 and c.statut <> 0 and c.date_commande between @d1 and @d2 group by ${act}, convert(char(7), c.date_commande, 126)`;
+  if (source === 'livraisons') return `select ${act} as activite, convert(char(7), bl.date_reel, 126) as mois, case when bl.statut = 1 then 1 else 0 end as facture, ${lh} as ht
+    from ds_bon_livraison bl inner join ds_livraison_article la on la.id_livraison = bl.id inner join ds_commande_article ca on la.id_ds_commande_article = ca.id left join activite ac on ac.id = ca.id_activite
+    where bl.date_reel between @d1 and @d2 group by ${act}, convert(char(7), bl.date_reel, 126), case when bl.statut = 1 then 1 else 0 end`;
+  return `select ${act} as activite, convert(char(7), fa.date_reel, 126) as mois, 0 as facture, ${lh} as ht
+    from ds_facture fa inner join ds_facture_livraison fl on fl.id_facture = fa.id inner join ds_livraison_article la on la.id_livraison = fl.id_livraison
+    inner join ds_commande_article ca on la.id_ds_commande_article = ca.id left join activite ac on ac.id = ca.id_activite
+    where fa.date_reel between @d1 and @d2 group by ${act}, convert(char(7), fa.date_reel, 126)`;
+}
+
 // Fuel taken by the engines: the desktop stores only the TTC amount (quantite x prix_u); HT = TTC / (1 + VAT of the fuel article).
 const FUEL_SORTIE_FROM = `engin_sortie_carburant s left join engin_parc_liaison_carburant l on l.id = s.id_carbu left join article a on a.id = l.id_carburant`;
 const FUEL_HT = '(s.prix_ttc / (1 + isnull(a.tva, 0) / 100.0))';
@@ -213,6 +237,7 @@ const famName = (x) => (x.famille || '(Sans famille)').trim();
 const upper = (x) => famName(x).toUpperCase();
 function categoryOf(x) {
   if (x.fuel) return 'gasoil';
+  if (Number(x.lub) === 1) return 'lubrifiant';
   if (FAMILLE_LUBRIFIANT.includes(upper(x))) return 'lubrifiant';
   if (FAMILLES_HORS_PR.includes(upper(x))) return null;
   return 'pieces';
@@ -371,7 +396,7 @@ async function feuillardQty(r, months, niveau) {
   return [...rows.values()].map((x) => ({ ...x, qte: x.qte.map(r3), total: r3(x.qte.reduce((a, b) => a + b, 0)) }));
 }
 // Spendings month by month (used by the PC page and by the spending alerts). from / to are Dates.
-async function depensesData(pool, { from, to, source, niveau, bl = 'tous' }, withFeuillard = true) {
+async function depensesData(pool, { from, to, source, niveau, bl = 'tous', activites: withAct = false }, withFeuillard = true) {
   const r = { from, to };
     const months = monthsBetween(from, to); const idx = new Map(months.map((m, i) => [m, i]));
     const [ach, conso, fuel] = await Promise.all([rq2(pool, r).query(achatSql(source, true)), niveau === 'general' ? rq2(pool, r).query(consoSql(true)) : { recordset: [] },
@@ -405,7 +430,28 @@ async function depensesData(pool, { from, to, source, niveau, bl = 'tous' }, wit
     tot.total_ht = r3(nf.total_ht + fa.total_ht); tot.total_ttc = r3(nf.total_ttc + fa.total_ttc);
     bl_split = { rows: [nf, fa, tot] };
   }
-  return { from: iso(from), to: iso(to), source, niveau, bl, months, rows: out, totaux, bl_split, feuillard, feuillard_error };
+  // Activités (sous-traitance) + the grand total "achats + activités" the desktop shows under its two tables
+  let activites = null, activites_error = null, general = null;
+  if (withAct) try {
+    const ar = await rq2(pool, r).query(activitesSql(source));
+    const lines = new Map(); const asp = source === 'livraisons' ? { non_facture: line('act:nf', 'BL non facturés', 'bl'), facture: line('act:f', 'BL facturés', 'bl') } : null;
+    for (const x of ar.recordset) {
+      if (asp) put(asp[Number(x.facture) === 1 ? 'facture' : 'non_facture'], x.mois, x.ht, x.ht);
+      if (!(bl === 'tous' || source !== 'livraisons' || (bl === 'facture') === (Number(x.facture) === 1))) continue;
+      if (!lines.has(x.activite)) lines.set(x.activite, line('act:' + x.activite, x.activite, 'activite'));
+      put(lines.get(x.activite), x.mois, x.ht, x.ht);
+    }
+    const alines = [...lines.values()].map(done).sort((a, b) => b.total_ht - a.total_ht || a.label.localeCompare(b.label));
+    const atot = line('act:total', 'TOTAL ACTIVITÉS', 'total'); alines.forEach((l) => months.forEach((_, i) => { atot.ht[i] += l.ht[i]; atot.ttc[i] += l.ttc[i]; }));
+    activites = { rows: alines, total: done(atot), bl_split: asp ? [done(asp.non_facture), done(asp.facture)] : null };
+    const sum2 = (key, label, a, b) => { const t = line(key, label, 'total'); months.forEach((_, i) => { t.ht[i] = a.ht[i] + b.ht[i]; t.ttc[i] = a.ttc[i] + b.ttc[i]; }); return done(t); };
+    if (bl_split && activites.bl_split) {
+      const [anf, afa] = activites.bl_split; const [pnf, pfa] = bl_split.rows;
+      const g1 = sum2('g:nf', 'BL non facturés (achats + activités)', pnf, anf), g2 = sum2('g:f', 'BL facturés (achats + activités)', pfa, afa);
+      general = { rows: [g1, g2, sum2('g:tot', 'Total BL (achats + activités)', g1, g2)] };
+    } else general = { rows: [sum2('g:tot', 'TOTAL GÉNÉRAL (achats + activités)', totaux[0], activites.total)] };
+  } catch (e) { console.error('achats depenses activités error:', e.message); activites_error = 'Activités (sous-traitance) inaccessibles.'; }
+  return { from: iso(from), to: iso(to), source, niveau, bl, months, rows: out, totaux, bl_split, activites, activites_error, general, feuillard, feuillard_error };
 }
 async function depenses(req, res) {
   const source = req.query.source || 'livraisons', niveau = req.query.niveau || 'general';
@@ -421,7 +467,7 @@ async function depenses(req, res) {
   if ((to - from) / 86400000 > MAX_SPAN_DAYS) return res.status(400).json({ error: 'Période trop longue (5 ans maximum).' });
   try {
     const pool = await getPool();
-    res.json(await depensesData(pool, { from, to, source, niveau, bl }));
+    res.json(await depensesData(pool, { from, to, source, niveau, bl, activites: true }));
   } catch (err) {
     console.error('achats depenses error:', err);
     res.status(500).json({ error: 'Erreur serveur.' });

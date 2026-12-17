@@ -20,7 +20,23 @@ const api_base = () => env('TELEGRAM_API', 'https://api.telegram.org');
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
-const codes = () => [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
+// Exact names of the "mécanique" sous-familles, one per line in backend/meca-sousfamilles.txt (TELEGRAM_MECA_SOUSFAMILLES_FILE to move it)
+let sfCache = { file: '', mtime: 0, list: [] };
+function sousFamilles() {
+  const file = env('TELEGRAM_MECA_SOUSFAMILLES_FILE', path.join(__dirname, '..', 'meca-sousfamilles.txt'));
+  try {
+    const mt = fs.statSync(file).mtimeMs;
+    if (sfCache.file !== file || sfCache.mtime !== mt) {
+      const seen = new Set(); const list = [];
+      fs.readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l[0] !== '#').forEach((l) => { const k = l.toLowerCase(); if (!seen.has(k)) { seen.add(k); list.push(l); } });
+      sfCache = { file, mtime: mt, list: list.slice(0, 400) };
+    }
+    return sfCache.list;
+  } catch (e) { return []; }
+}
+const lit = (v) => "N'" + String(v).replace(/'/g, "''") + "'";
+// With a sous-famille list and no explicit TELEGRAM_MECA_CODES, the article-code rule is off (the list is the definition).
+const codes = () => (/^\s*(off|none|aucun|-)\s*$/i.test(String(env('TELEGRAM_MECA_CODES', ''))) || (env('TELEGRAM_MECA_CODES', '') === '' && sousFamilles().length)) ? [] : [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
 const NORM = "'-' + replace(replace(replace(replace(ax.code_article, '/', '-'), '.', '-'), ' ', '-'), '_', '-') + '-'";   // MEC.ROUL/01 -> -MEC-ROUL-01-
 const codeOr = () => codes().map((c) => `(${NORM}) collate Latin1_General_CI_AI like '%-${c}-%'`).join(' or ');
 const patterns = () => String(env('TELEGRAM_MECA_MATCH', '')).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 6);
@@ -54,6 +70,7 @@ function period(k) {
 function meca(col) {
   const parts = [];
   if (codes().length) parts.push(`exists (select 1 from article ax where ax.id = ${col} and (${codeOr()}))`);
+  if (sousFamilles().length) parts.push(`exists (select 1 from tableau_article_sous_famille ts inner join sous_famille sg on sg.id = ts.id_sous_famille where ts.id_article = ${col} and ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI in (${sousFamilles().map(lit).join(', ')}))`);
   if (patterns().length) {
     const ors = patterns().map((_, i) => `f.designation collate Latin1_General_CI_AI like @m${i} or sf.designation collate Latin1_General_CI_AI like @m${i}`).join(' or ');
     parts.push(`exists (select 1 from tableau_article_sous_famille tt inner join sous_famille sf on sf.id = tt.id_sous_famille inner join famille f on f.id = sf.id_famille where tt.id_article = ${col} and (${ors}))`);
@@ -251,6 +268,16 @@ async function filtreText() {
     out += `\n<b>Code article</b> (partie du milieu du code) : ${codes().length} repères\n` + codes().map((c) => `<code>${esc(c)}</code> ${by.get(c) || 0}`).join(' · ') + '\n';
     const none0 = codes().filter((c) => !by.get(c)); if (none0.length) out += `\n⚠️ Aucun article pour : ${none0.map((c) => esc(c)).join(', ')}\n`;
   }
+  if (sousFamilles().length) {
+    const rows = await q(`select k.n as nom, count(distinct ts.id_article) as nb from (values ${sousFamilles().map((n) => '(' + lit(n) + ')').join(',')}) k(n)
+      left join sous_famille sg on ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI = k.n collate Latin1_General_CI_AI
+      left join tableau_article_sous_famille ts on ts.id_sous_famille = sg.id group by k.n order by count(distinct ts.id_article) desc`);
+    const tot = rows.reduce((t, r) => t + Number(r.nb), 0); found += tot;
+    out += `\n<b>Sous-familles mécaniques</b> : ${sousFamilles().length} noms dans meca-sousfamilles.txt · <b>${tot}</b> article(s)\n`;
+    out += rows.filter((r) => Number(r.nb) > 0).slice(0, 25).map((r) => `• ${esc(t(r.nom, 40))} : ${r.nb}`).join('\n') + '\n';
+    const none0 = rows.filter((r) => !Number(r.nb)).map((r) => r.nom);
+    if (none0.length) out += `\n⚠️ Noms sans article (faute de frappe ou sous-famille vide) : ${none0.map((n) => esc(n)).join(' · ')}\n`;
+  }
   if (patterns().length) {
     const rows = await q(`select f.designation as famille, sf.designation as sous_famille, count(distinct tt.id_article) as nb
       from famille f inner join sous_famille sf on sf.id_famille = f.id inner join tableau_article_sous_famille tt on tt.id_sous_famille = sf.id
@@ -350,10 +377,11 @@ async function baseline() {
 // Announce the documents whose id is above the last one seen. A document whose lines are not saved yet (the desktop saves the header, then the lines)
 // is waited for up to 10 minutes. `seen.max` only moves up as far as everything below it has been dealt with.
 const waiting = new Map();
-async function news(kind, table, fetchRows, format, extra) {
+async function news(kind, table, fetchRows, format, extra, dateOf) {
   const st = loadState(); const out = [];
   if (!st.seen[kind]) { st.seen[kind] = { max: Number((await q(MAXI(table)))[0].m) || 0, above: [] }; saveState(); return out; }
   const s = st.seen[kind];
+  const cutoff = st.launch && st.launch.at ? new Date(new Date(st.launch.at).getTime() - 36 * 3600 * 1000) : null;
   const ids = (await q(`select top 200 id from ${table} where id > @m${extra ? ' and ' + extra : ''} order by id`, { m: s.max })).map((r) => r.id);
   if (!ids.length) return out;
   const rows = await fetchRows(ids);
@@ -361,13 +389,20 @@ async function news(kind, table, fetchRows, format, extra) {
   let max = s.max; let blocked = false; const above = new Set(s.above);
   for (const id of ids) {
     const lines = byId.get(id);
-    if (lines && lines.length && !above.has(id)) { out.push(format(id, lines)); above.add(id); }
+    if (lines && lines.length && !above.has(id)) {
+      // never announce a document dated before the bot was launched (only the new ones): protects against a lost / wrong saved position
+      const dt = dateOf ? dateOf(lines[0]) : null; const old = dt && cutoff && new Date(dt) < cutoff;
+      if (!old) out.push(format(id, lines)); above.add(id);
+    }
     const ready = !!(lines && lines.length);
     // a BSM / réception with no mechanical line is simply not for us: let it go after the grace period (lines may still be on their way)
     const key = kind + id; if (!ready && !above.has(id)) { if (!waiting.has(key)) waiting.set(key, Date.now()); if (Date.now() - waiting.get(key) < 10 * 60 * 1000) blocked = true; else { waiting.delete(key); above.add(id); } }
     if (!blocked) max = id;
   }
   s.max = max; s.above = [...above].filter((i) => i > max); saveState();
+  // flood guard: more than TELEGRAM_MAX_NEW documents of one kind in one poll is not "new" activity (lost position, long stop...): one summary line instead
+  const cap = Number(env('TELEGRAM_MAX_NEW', 15)) || 15;
+  if (out.length > cap) return [`ℹ️ ${out.length} documents (${kind.toUpperCase()}) ajoutés depuis la dernière vérification : non détaillés. Utilisez le menu pour les consulter.`];
   return out;
 }
 
@@ -378,15 +413,15 @@ async function pollNews() {
     where h.id in (${ids.join(',')}) and ${meca('l.id_article')} ${table === 'bsm' ? 'and l.quantite <> 0' : ''} order by h.id`);
   const tag = (k) => (arr) => arr.map((text) => ({ kind: k, text }));
   msgs.push(...tag('bsm')(await news('bsm', 'bsm', mecaLines('bsm', 'bsm_article', 'id_bsm', 'h.date_bsm, h.heure_bsm, h.n_ot, h.type_stock, u.login as createur, i.nom as receptionniste, a.code_article, a.designation, l.quantite'),
-    (id, ls) => { const r = ls[0]; return `🔧 <b>Nouveau BSM mécanique n° ${id}</b>\n<i>${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); })));
+    (id, ls) => { const r = ls[0]; return `🔧 <b>Nouveau BSM mécanique n° ${id}</b>\n<i>${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.date_bsm)));
   msgs.push(...tag('rec')(await news('rec', 'reception', mecaLines('reception', 'reception_article', 'id_reception', 'isnull(h.date_reel, h.date_reception) as d, h.heure_reception, f.nom as fournisseur, c.n_commande, a.code_article, a.designation, l.qt_recu, l.qt_mauvais_etat'),
-    (id, ls) => { const r = ls[0]; return `📥 <b>Nouvelle réception mécanique n° ${id}</b>\n<i>${fmtD(r.d)} ${fmtT(r.heure_reception)}${r.fournisseur ? ' · ' + esc(r.fournisseur) : ''}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); })));
+    (id, ls) => { const r = ls[0]; return `📥 <b>Nouvelle réception mécanique n° ${id}</b>\n<i>${fmtD(r.d)} ${fmtT(r.heure_reception)}${r.fournisseur ? ' · ' + esc(r.fournisseur) : ''}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.d)));
   msgs.push(...tag('of')(await news('of', 'atelier_creer', async (ids) => q(`select a.id, a.n_of, a.quantite, a.date_prevu, a.etat, art.designation, art.code_article from atelier_creer a left join article art on art.id = a.id_article where a.id in (${ids.join(',')})`),
     (id, [r]) => `📋 <b>Nouvel OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))} <code>${esc(r.code_article || '')}</code>\n  Quantité <b>${n2(r.quantite)}</b>${r.date_prevu ? ' · prévu le ' + fmtD(r.date_prevu) : ''}`, "isnull(date_consultation, date_prevu) >= cast(@ofFrom as date)")));
   msgs.push(...tag('ofr')(await news('ofr', 'atelier_reception', async (ids) => q(`select r.id, r.id_atelier, r.qt_recu, r.date_reception, a.n_of, a.quantite, isnull(a.etat, '') as etat, art.designation, (select sum(qt_recu) from atelier_reception where id_atelier = a.id) as total from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier left join article art on art.id = a.id_article where r.id in (${ids.join(',')})`),
-    (id, [r]) => touched.add(r.id_atelier) && `✅ <b>Réception sur l'OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))}\n  +<b>${n2(r.qt_recu)}</b> reçu(s) · total ${n2(r.total)} / ${n2(r.quantite)} · <b>${esc(r.etat || '—')}</b>`, "id_atelier in (select a.id from atelier_creer a where " + OF_RANGE + ")")));
+    (id, [r]) => touched.add(r.id_atelier) && `✅ <b>Réception sur l'OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))}\n  +<b>${n2(r.qt_recu)}</b> reçu(s) · total ${n2(r.total)} / ${n2(r.quantite)} · <b>${esc(r.etat || '—')}</b>`, "id_atelier in (select a.id from atelier_creer a where " + OF_RANGE + ")", (r) => r.date_reception)));
   msgs.push(...tag('brm')(await news('brm', 'brm', async (ids) => q(`select h.id, h.date_retour, a.code_article, a.designation, l.quantite from brm h inner join brm_article l on l.id_brm = h.id inner join article a on a.id = l.id_article where h.id in (${ids.join(',')}) and ${meca('l.id_article')} and l.quantite <> 0 order by h.id`),
-    (id, ls) => `↩️ <b>Nouveau retour magasin mécanique (BRM) n° ${id}</b>\n<i>${fmtD(ls[0].date_retour)}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''))));
+    (id, ls) => `↩️ <b>Nouveau retour magasin mécanique (BRM) n° ${id}</b>\n<i>${fmtD(ls[0].date_retour)}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''), undefined, (r) => r.date_retour)));
   // an OF changes état (without a réception being entered through the bot's own "réception" message above)
   const st = loadState(); const known = st.ofEtat || null;
   const cur = await q(`select a.id, a.n_of, isnull(a.etat, '') as etat, a.quantite, art.designation, isnull((select sum(qt_recu) from atelier_reception where id_atelier = a.id), 0) as recu from atelier_creer a left join article art on art.id = a.id_article where (isnull(a.etat, '') <> 'Soldé'${known && Object.keys(known).length ? ` or a.id in (${Object.keys(known).map(Number).filter(Number.isInteger).slice(0, 2000).join(',')})` : ''}) and ${OF_RANGE}`);
@@ -454,4 +489,4 @@ async function start() {
 }
 function stop() { running = false; if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, _t: { onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
+module.exports = { start, stop, _t: { meca, codes, sousFamilles, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };

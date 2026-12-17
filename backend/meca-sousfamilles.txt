@@ -1,0 +1,57 @@
+# Sous-familles « mécanique » suivies par le bot Telegram : une par ligne (nom exact de la sous-famille ; majuscules, accents et espaces autour sont ignorés).
+# Les lignes vides et celles qui commencent par # sont ignorées. Le bouton « Filtre mécanique » du bot indique les noms qui ne correspondent à aucune sous-famille.
+ACIER ORDINAIRE
+ETIRE
+fer
+inox
+TOLE
+accouplement
+aimant
+attache
+axe
+bague
+boule
+chaine & attache
+chemise
+courroie
+crémaillère
+Divers mécanique
+ecrou de serrage
+embrayage & disque embrayage
+ferodo
+filière
+flasque
+Fraise & foret & tarraud & filière & tarraud & outil & mandrin & pastille
+garniture mécanique
+grattoir
+guide
+joint
+manchon
+manomètre
+Métrologie & pieds à coulisse
+palier
+parahuile
+patin
+pièces OMS
+Pièces usinables
+pignon
+plateau
+plots
+poulie
+Produits isolation
+rail
+réducteur
+ressort
+rondelle frein
+rotule
+roue
+rouleau
+roulement
+serre axe
+serre clips
+tapis
+thermomètre
+thermostat & embout thermostat
+transmetteur
+Veco Bloc
+ventillateur
