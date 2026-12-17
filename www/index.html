@@ -1737,22 +1737,24 @@
     try {
       if (S.view === 'famille') {
         // purchases per famille, as the desktop "état achat par famille"
-        const d = await api(`/achats/synthese/general?${qs}`, { fresh: true });
-        const tot = HT ? d.total_ht : d.total_ttc, other = HT ? d.total_ttc : d.total_ht;
+        const d = await api(`/achats/synthese/general?${qs}&act=1`, { fresh: true });
+        const A0 = d.activites && d.activites.rows.length ? d.activites : null, aT = A0 ? A0.total_ht : 0; // activités: HT only (TTC = HT)
+        const tot = (HT ? d.total_ht : d.total_ttc) + aT, other = (HT ? d.total_ttc : d.total_ht) + aT;
         box.innerHTML = `
           <h3 style="text-align:center;margin:0 0 10px">ÉTAT ACHAT PAR FAMILLE ${escapeHtml(monthTitle(S.month))}</h3>
           ${d.familles.length ? `<table style="${TBL}"><tr><th style="${TD};text-align:left">Désignation</th><th style="${TD};text-align:right">TOTAL ${BASE}</th></tr>
-            ${d.familles.map((f) => `<tr><td style="${TD}">${escapeHtml(f.famille)}</td><td style="${TD};text-align:right">${fmtMoney(HT ? f.total_ht : f.total_ttc)}</td></tr>`).join('')}</table>
+            ${d.familles.map((f) => `<tr><td style="${TD}">${escapeHtml(f.famille)}</td><td style="${TD};text-align:right">${fmtMoney(HT ? f.total_ht : f.total_ttc)}</td></tr>`).join('')}
+            ${A0 ? `<tr><td style="${TD};font-weight:700;background:var(--bg)" colspan="2">ACTIVITÉS (sous-traitance, HT sans TVA)</td></tr>${A0.rows.map((a) => `<tr><td style="${TD}">${escapeHtml(a.activite)}</td><td style="${TD};text-align:right">${fmtMoney(a.ht)}</td></tr>`).join('')}<tr><td style="${TD};font-weight:700">TOTAL ACTIVITÉS</td><td style="${TD};text-align:right;font-weight:700">${fmtMoney(aT)}</td></tr>` : ''}</table>${d.activites_error ? `<div class="muted" style="color:var(--danger,#c0392b);margin-top:6px">${escapeHtml(d.activites_error)}</div>` : ''}
             <div style="text-align:right;margin-top:10px"><span style="display:inline-block;border:2px solid var(--ink);padding:6px 14px;font-weight:700">${fmtMoney(tot)}</span></div>
             <div class="muted" style="text-align:right;margin-top:4px">${HT ? 'TTC' : 'HT'} : ${fmtMoney(other)}</div>${shareBtn()}` : '<div class="empty">Aucun achat sur ce mois</div>'}`;
         const sh = box.querySelector('#sy-share');
         if (sh) sh.onclick = () => shareTablePng('ÉTAT ACHAT PAR FAMILLE ' + monthTitle(S.month), ['Désignation', 'TOTAL ' + BASE],
-          d.familles.map((f) => [f.famille, fmtMoney(HT ? f.total_ht : f.total_ttc)]), [['TOTAL ' + BASE, fmtMoney(tot)], ['TOTAL ' + (HT ? 'TTC' : 'HT'), fmtMoney(other)]]).catch((e) => { if (e.name !== 'AbortError') showToast(e.message, true); });
+          d.familles.map((f) => [f.famille, fmtMoney(HT ? f.total_ht : f.total_ttc)]).concat(A0 ? [['ACTIVITÉS (sous-traitance)', '']].concat(A0.rows.map((a) => ['   ' + a.activite, fmtMoney(a.ht)])) : []), [['TOTAL ' + BASE, fmtMoney(tot)], ['TOTAL ' + (HT ? 'TTC' : 'HT'), fmtMoney(other)]]).catch((e) => { if (e.name !== 'AbortError') showToast(e.message, true); });
       } else {
         // general: purchases against consumption per category + the month's status
-        const [d, g] = await Promise.all([api(`/achats/synthese/categories?${qs}`, { fresh: true }), api(`/achats/synthese/general?${qs}`, { fresh: true })]);
+        const [d, g] = await Promise.all([api(`/achats/synthese/categories?${qs}&act=1`, { fresh: true }), api(`/achats/synthese/general?${qs}`, { fresh: true })]);
         const q = (n) => (n ? Number(n).toLocaleString('fr-FR', { maximumFractionDigits: 0 }) : '');
-        const st = g.statuts; const totA = HT ? d.total_achats_ht : d.total_achats, totC = HT ? d.total_consommation_ht : d.total_consommation;
+        const st = g.statuts; const AC = d.activites && d.activites.rows.length ? d.activites : null, aT = AC ? AC.total_ht : 0; const totA = HT ? d.total_achats_ht : d.total_achats, totC = HT ? d.total_consommation_ht : d.total_consommation;
         box.innerHTML = `
           <h3 style="text-align:center;margin:0 0 10px">ÉTAT ACHATS MOIS ${escapeHtml(monthTitle(S.month))}</h3>
           <table style="${TBL}"><tr><th style="${TD}" colspan="2"></th><th style="${TD};text-align:right">QTÉ</th><th style="${TD};text-align:right">MONTANT ${BASE}</th></tr>
@@ -1762,6 +1764,10 @@
           </table>
           <table style="${TBL};margin-top:12px"><tr><td style="${TD};font-weight:700">TOTAL ACHATS ${BASE}</td><td style="${TD};text-align:right;font-weight:700">${fmtMoney(totA)}</td></tr>
             <tr><td style="${TD};font-weight:700">TOTAL CONSOMMATION ${BASE}</td><td style="${TD};text-align:right;font-weight:700">${fmtMoney(totC)}</td></tr></table>
+          ${AC ? `<table style="${TBL};margin-top:12px"><tr><th style="${TD};text-align:left" colspan="2">ACTIVITÉS (sous-traitance, HT sans TVA)</th></tr>
+            ${AC.rows.map((a) => `<tr><td style="${TD}">${escapeHtml(a.activite)}</td><td style="${TD};text-align:right">${fmtMoney(a.ht)}</td></tr>`).join('')}
+            <tr><td style="${TD};font-weight:700">TOTAL ACTIVITÉS</td><td style="${TD};text-align:right;font-weight:700">${fmtMoney(aT)}</td></tr></table>
+            <table style="${TBL};margin-top:12px"><tr><td style="${TD};font-weight:700;background:var(--bg)">TOTAL GÉNÉRAL ${BASE} : achats + activités</td><td style="${TD};text-align:right;font-weight:700;background:var(--bg)">${fmtMoney(totA + aT)}</td></tr></table>` : ''}${d.activites_error ? `<div class="muted" style="color:var(--danger,#c0392b);margin-top:6px">${escapeHtml(d.activites_error)}</div>` : ''}
           <div class="muted" style="margin-top:8px">Tous les montants sont en <strong>${HT ? 'HT (sans TVA)' : 'TTC (avec TVA)'}</strong>. Achats : quantité × prix HT − remise, TVA de l'article (de la facture pour les factures). Consommation : sorties magasin (BSM) au prix HT de l'article, TVA de l'article pour le TTC ; gasoil : sorties carburant des engins (montant TTC saisi au bureau, HT déduit avec la TVA du carburant). Touchez une catégorie pour le détail.</div>${shareBtn()}
           <h3 style="margin:16px 0 6px">Statut général du mois</h3>
           <div class="muted">Commandes (date de signature) · ${BASE}</div>
@@ -1771,7 +1777,7 @@
           ${st.da.map((c) => `<div class="line-item"><div class="line-name">${escapeHtml(c.label)}</div><span>${c.nb}</span></div>`).join('') || '<div class="muted">Aucune</div>'}`;
         box.querySelector('#sy-share').onclick = () => shareTablePng('ÉTAT ACHATS MOIS ' + monthTitle(S.month) + ' (' + BASE + ')', ['Catégorie', 'QTÉ', 'MONTANT ' + BASE],
           d.categories.flatMap((c) => [[c.label + ' · ACHAT', q(c.achat.qte), fmtMoney(val(c.achat, ''))], ['   CONSOMMATION', q(c.consommation.qte), fmtMoney(val(c.consommation, ''))]]),
-          [['TOTAL ACHATS ' + BASE, '', fmtMoney(totA)], ['TOTAL CONSOMMATION ' + BASE, '', fmtMoney(totC)]]).catch((e) => { if (e.name !== 'AbortError') showToast(e.message, true); });
+          [['TOTAL ACHATS ' + BASE, '', fmtMoney(totA)]].concat(AC ? [['TOTAL ACTIVITÉS (HT)', '', fmtMoney(aT)], ['TOTAL GÉNÉRAL ' + BASE, '', fmtMoney(totA + aT)]] : [], [['TOTAL CONSOMMATION ' + BASE, '', fmtMoney(totC)]])).catch((e) => { if (e.name !== 'AbortError') showToast(e.message, true); });
         box.querySelectorAll('[data-cat]').forEach((r) => { r.onclick = async () => {
           const { sheet, close } = openSheet('<div class="empty">Chargement…</div>');
           try {

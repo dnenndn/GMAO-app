@@ -252,12 +252,26 @@ function parseSynth(req, res) {
   return { r, source };
 }
 
+// Activités (sous-traitance) of the month for the mobile summary: one line per activité, HT only (TTC = HT, no VAT is stored). Only when ?act=1.
+async function loadActivites(pool, q, req) {
+  const none = { rows: [], total_ht: 0, total_ttc: 0 };
+  if (String(req.query.act || '') !== '1') return { activites: null, activites_error: null };
+  try {
+    const rs = (await rq2(pool, q.r).query(activitesSql(q.source))).recordset; const m = new Map();
+    for (const x of rs) m.set(x.activite, (m.get(x.activite) || 0) + Number(x.ht || 0));
+    const rows = [...m.entries()].map(([activite, ht]) => ({ activite, ht: r3(ht), ttc: r3(ht) })).sort((a, b) => b.ht - a.ht || a.activite.localeCompare(b.activite));
+    const total = r3(rows.reduce((t, x) => t + x.ht, 0));
+    return { activites: { rows, total_ht: total, total_ttc: total }, activites_error: null };
+  } catch (e) { console.error('achats synthese activités error:', e.message); return { activites: none, activites_error: 'Activités (sous-traitance) inaccessibles.' }; }
+}
+
 // Picture 1: purchases per famille (TTC) + general status of the month.
 router.get('/synthese/general', async (req, res) => {
   const q = parseSynth(req, res); if (!q) return;
   try {
     const pool = await getPool();
-    const [ach, cmd, bl, da] = await Promise.all([
+    const [act, ach, cmd, bl, da] = await Promise.all([
+      loadActivites(pool, q, req),
       rq2(pool, q.r).query(achatSql(q.source)),
       rq2(pool, q.r).query(`
         select x.statut, count(distinct x.id) as nb, sum(x.ht) as ht, sum(x.ht * (1 + isnull(x.tva, 0) / 100.0)) as ttc from (
@@ -281,7 +295,7 @@ router.get('/synthese/general', async (req, res) => {
     const CMD = { 0: 'En attente', 1: 'En cours', 5: 'Annulée', 10: 'Clôturée' };
     const DA = { 0: 'En cours', 1: 'Confirmées', 2: 'Refusées', 3: 'Chez l\'administrateur', 4: 'Reportées', 10: 'Clôturées' };
     res.json({
-      month: req.query.month, label: q.r.label, source: q.source, familles,
+      month: req.query.month, label: q.r.label, source: q.source, familles, activites: act.activites, activites_error: act.activites_error,
       total_ttc: r3(familles.reduce((s, f) => s + f.total_ttc, 0)), total_ht: r3(familles.reduce((s, f) => s + f.total_ht, 0)),
       statuts: {
         commandes: cmd.recordset.map((x) => ({ statut: x.statut, label: CMD[x.statut] || String(x.statut), nb: x.nb, ttc: r3(x.ttc), ht: r3(x.ht) })),
@@ -325,10 +339,10 @@ router.get('/synthese/categories', async (req, res) => {
   const q = parseSynth(req, res); if (!q) return;
   try {
     const pool = await getPool();
-    const { cats } = await loadCategories(pool, q);
+    const [{ cats }, act] = await Promise.all([loadCategories(pool, q), loadActivites(pool, q, req)]);
     const categories = [...cats.values()].map((c) => ({ code: c.code, label: c.label, achat: amount(c.achat), consommation: amount(c.consommation) }));
     const sum = (f) => r3(categories.reduce((s, c) => s + f(c), 0));
-    res.json({ month: req.query.month, label: q.r.label, source: q.source, categories,
+    res.json({ month: req.query.month, label: q.r.label, source: q.source, categories, activites: act.activites, activites_error: act.activites_error,
       total_achats: sum((c) => c.achat.ttc), total_achats_ht: sum((c) => c.achat.ht),
       total_consommation: sum((c) => c.consommation.ttc), total_consommation_ht: sum((c) => c.consommation.ht) });
   } catch (err) {
