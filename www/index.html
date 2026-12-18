@@ -1267,7 +1267,7 @@
     achats: [['synth', 'Synthèse', null], ['cmd', 'Commandes', null], ['bl', 'BL', null], ['fac', 'Factures', null]],
     analyse: [['min', 'Sous minimum', 'stock.insight'], ['dormant', 'Dormant', 'stock.insight'], ['cmp', 'Entrées / sorties', 'stock.insight'], ['valeur', 'Valeur', 'stock.valuation']],
     feuillard: [['stk', 'Stock', null], ['mvt', 'Mouvements', 'feuillard.write'], ['prod', 'Production', 'feuillard.production'], ['qual', 'Qualité', 'feuillard.qualite'], ['rend', 'Rendement', 'feuillard.stats'], ['dech', 'Déchet', 'feuillard.stats'], ['arr', 'Arrêts', 'feuillard.stats'], ['cau', 'Causes', 'feuillard.stats']],
-    parc: [['conso', 'Consommation', null], ['charge', 'Charge', 'money.view'], ['cpt', 'Compteurs engins', 'maintenance.view'], ['cuve', 'Cuve', 'parc.cuve'], ['bons', 'Bons', null], ['alertes', 'Alertes', null], ['papiers', 'Papiers', null]]
+    parc: [['conso', 'Consommation', null], ['charge', 'Coût engins', 'money.view'], ['cpt', 'Compteurs engins', 'maintenance.view'], ['cuve', 'Cuve', 'parc.cuve'], ['bons', 'Bons', null], ['alertes', 'Alertes', null], ['papiers', 'Papiers', null]]
   };
 
   function renderHub(tab, renderers) {
@@ -3095,31 +3095,39 @@
   // Charge totale per engine: fuel + parts + papers over the period (money roles).
   async function renderParcCharge(root) {
     root.innerHTML = parcPeriodCard() + '<div id="parc-body"><div class="card"><div class="empty">Chargement…</div></div></div>';
+    let D = null, HT = false;
+    const paint = () => {
+      const box = document.getElementById('parc-body'); if (!box || !D) return;
+      const sfx = HT ? '_ht' : '_ttc', T0 = D.totaux, g = (o, k) => o[k + sfx];
+      const engins = D.engins.slice().sort((a, b) => g(b, 'total') - g(a, 'total')).map((e, i) => ({ ...e, rang: i + 1 }));
+      if (!engins.length) { box.innerHTML = '<div class="card"><div class="empty">Aucune charge sur cette période</div></div>'; return; }
+      const tot = g(T0, 'total'), max = g(engins[0], 'total');
+      const pct = (x, t = tot) => (t > 0 ? (x / t * 100).toFixed(0) + ' %' : '');
+      const parts = (e) => [['Carburant', g(e, 'carburant'), 'var(--accent)'], ['Lubrifiants', g(e, 'lubrifiants'), '#e6a100'], ['Pièces', g(e, 'pieces'), 'var(--ink, #333)'], ['Papiers', e.papiers, '#999']];
+      box.innerHTML = `
+        <div class="card" style="padding:10px"><div class="segmented" style="margin-top:0"><button type="button" data-ht="0" class="${HT ? '' : 'selected'}">TTC</button><button type="button" data-ht="1" class="${HT ? 'selected' : ''}">HT</button></div></div>
+        <div class="card"><strong>${fmtMoney0(tot)}</strong> <span class="muted">${HT ? 'HT' : 'TTC'}</span>
+          <div class="muted">${parts(T0).map(([l, v]) => `${l} ${fmtMoney0(v)} (${pct(v)})`).join(' · ')}</div>
+          <div class="muted">${engins.length} engin(s) · du ${frDate(D.from)} au ${frDate(D.to)}</div></div>
+        <div class="card">${engins.map((e) => { const et = g(e, 'total'); return `
+          <div class="article-row" data-e="${e.id_engin}" style="cursor:pointer;align-items:flex-start">
+            <div style="min-width:0;flex:1">
+              <div class="name">${e.rang}. ${escapeHtml(e.engin)} ${e.matricule ? '· ' + escapeHtml(e.matricule) : ''}</div>
+              <div style="display:flex;height:5px;margin:3px 0;background:var(--line);border-radius:3px;overflow:hidden;width:${Math.max(3, Math.round(et / max * 100))}%">
+                ${parts(e).map(([, v, c]) => `<div style="width:${et > 0 ? v / et * 100 : 0}%;background:${c}"></div>`).join('')}</div>
+              <div class="code">${parts(e).map(([l, v]) => `${l} ${fmtMoney0(v)}`).join(' · ')}</div>
+            </div>
+            <div style="text-align:right;white-space:nowrap;flex-shrink:0;padding-left:8px"><strong>${fmtMoney0(et)}</strong><div class="muted">${pct(et)}</div></div>
+          </div>`; }).join('')}</div>
+        <div class="muted" style="padding:4px 4px 12px">Carburant : sorties de carburant de l'engin (le bureau ne saisit que le TTC, le HT en est déduit avec la TVA de l'article). Lubrifiants et pièces : sorties magasin (BSM) liées à l'engin, un BSM de plusieurs engins est réparti à parts égales. Papiers : assurance, vignette et visite dont le début tombe dans la période (sans TVA).</div>`;
+      box.querySelectorAll('[data-ht]').forEach((b) => { b.onclick = () => { HT = b.dataset.ht === '1'; paint(); }; });
+      box.querySelectorAll('[data-e]').forEach((r) => { r.onclick = () => openEnginSheet(Number(r.dataset.e)); });
+    };
     const load = async () => {
       const box = document.getElementById('parc-body'); if (!box) return;
       const P = parcPeriod();
-      try {
-        const d = await api(`/parc/charge?from=${P.from}&to=${P.to}`, { fresh: true });
-        if (!d.engins.length) { box.innerHTML = '<div class="card"><div class="empty">Aucune charge sur cette période</div></div>'; return; }
-        const T = d.totaux, max = d.engins[0].total;
-        const pct = (x) => (T.total > 0 ? (x / T.total * 100).toFixed(0) + ' %' : '');
-        box.innerHTML = `
-          <div class="card"><strong>${fmtMoney0(T.total)}</strong>
-            <div class="muted">Carburant ${fmtMoney0(T.carburant)} (${pct(T.carburant)}) · Pièces ${fmtMoney0(T.pieces)} (${pct(T.pieces)}) · Papiers ${fmtMoney0(T.papiers)} (${pct(T.papiers)})</div>
-            <div class="muted">${d.engins.length} engin(s) · du ${frDate(d.from)} au ${frDate(d.to)}</div></div>
-          <div class="card">${d.engins.map((e) => `
-            <div class="article-row" data-e="${e.id_engin}" style="cursor:pointer;align-items:flex-start">
-              <div style="min-width:0;flex:1">
-                <div class="name">${e.rang}. ${escapeHtml(e.engin)} ${e.matricule ? '· ' + escapeHtml(e.matricule) : ''}</div>
-                <div style="display:flex;height:5px;margin:3px 0;background:var(--line);border-radius:3px;overflow:hidden;width:${Math.max(3, Math.round(e.total / max * 100))}%">
-                  <div style="width:${e.carburant / e.total * 100}%;background:var(--accent)"></div><div style="width:${e.pieces / e.total * 100}%;background:var(--ink, #333)"></div><div style="width:${e.papiers / e.total * 100}%;background:#999"></div></div>
-                <div class="code">Carburant ${fmtMoney0(e.carburant)} · Pièces ${fmtMoney0(e.pieces)} · Papiers ${fmtMoney0(e.papiers)}</div>
-              </div>
-              <div style="text-align:right;white-space:nowrap;flex-shrink:0;padding-left:8px"><strong>${fmtMoney0(e.total)}</strong><div class="muted">${pct(e.total)}</div></div>
-            </div>`).join('')}</div>
-          <div class="muted" style="padding:4px 4px 12px">Carburant : montant saisi au bureau. Pièces : sorties magasin (BSM) liées à l'engin, au prix HT. Papiers : assurance, vignette et visite dont le début tombe dans la période.</div>`;
-        box.querySelectorAll('[data-e]').forEach((r) => { r.onclick = () => openEnginSheet(Number(r.dataset.e)); });
-      } catch (e) { box.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; }
+      try { D = await api(`/parc/charge?from=${P.from}&to=${P.to}`, { fresh: true }); paint(); }
+      catch (e) { box.innerHTML = `<div class="card"><div class="error">${escapeHtml(e.message)}</div></div>`; }
     };
     wireParcPeriod(load);
     load();

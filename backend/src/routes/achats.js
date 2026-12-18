@@ -524,4 +524,5 @@ module.exports.pace = pace;
 module.exports.alerts = alertsRoute;
 module.exports.prix = prix;
 module.exports.insightsSql = { FAM_OF, FUEL_JOIN, CATS };   // also served without login on the office network (server.js, /api/pc/depenses)
+module.exports.lubSql = { LUB_LIST, FAMILLE_LUBRIFIANT };
 module.exports.synth = { achatSql, consoSql, fuelSql, categoryOf, famName, CATS, SOURCES, r3 };

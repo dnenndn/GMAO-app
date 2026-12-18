@@ -266,3 +266,13 @@ covers a stopped PC, a lost internet connection or a stopped Cloudflare tunnel.
 ## Xiaomi phones
 
 See `docs/NOTIFICATIONS_XIAOMI.md` (autostart, battery and lock settings so that notifications arrive).
+
+## Tester une modification avant la production (copie de TEST)
+
+`scripts\test-env.bat` fait une copie du dossier (`...-TEST`, à côté de la production) et la lance sur le **port 4001** avec `STAGING=1` :
+lecture seule (toute écriture sur `/api` est refusée sauf la connexion), pas de bot Telegram, pas d'alertes ni de notifications, bandeau rouge « ENVIRONNEMENT DE TEST » sur `/comparaison`.
+Elle lit les vraies bases : on voit donc les vrais chiffres, sans rien risquer. La production (port 4000) continue de tourner, le tunnel ne pointe pas vers 4001.
+
+1. Sans patch : `scripts\test-env.bat` (teste le dossier tel qu'il est). Avec un patch reçu : `scripts\test-env.bat C:\chemin\mon.patch` (appliqué seulement dans la copie).
+2. Ouvrir `http://localhost:4001/comparaison` (ou `http://IP-DU-PC:4001/comparaison` depuis un autre PC du bureau), vérifier, puis Ctrl+C.
+3. Si tout est bon : appliquer le même patch en production (`git am mon.patch`) et redémarrer le backend (port 4000).

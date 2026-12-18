@@ -42,6 +42,7 @@ const { requireAuth } = require('./middleware/auth');
 const { requireFeature, requireAny } = require('./features');
 const daReviewRoutes = require('./routes/daReview');
 const permissionsRoutes = require('./routes/permissions');
+const { STAGING, readOnlyGuard } = require('./staging');
 const { apiLimiter, securityHeaders, corsOptions, checkSecrets, lanOnly } = require('./security');
 
 const app = express();
@@ -61,6 +62,7 @@ app.use(securityHeaders);
 app.use(cors(corsOptions()));
 app.use('/api', apiLimiter());
 app.use(express.json());
+if (STAGING) app.use('/api', readOnlyGuard);   // TEST copy: read only (see staging.js)
 
 // /api/health = the web server answers; /api/health?deep=1 also checks both SQL databases
 // (use the deep one for an external uptime monitor, see BACKEND_README.md).
@@ -109,6 +111,7 @@ app.get('/api/pc/comparaison', lanOnly, require('./routes/stockinsight').compara
 app.get('/api/pc/depenses', lanOnly, require('./routes/achats').depenses);
 app.get('/api/pc/depenses/alerts', lanOnly, require('./routes/achats').alerts);
 app.get('/api/pc/depenses/pace', lanOnly, require('./routes/achats').pace);
+app.get('/api/pc/engins', lanOnly, require('./enginsCout').handler);   // cost per vehicle of the parc roulant
 app.get('/api/pc/depenses/prix', lanOnly, require('./routes/achats').prix);
 app.get('/api/pc/gaz', lanOnly, async (req, res) => { try { res.json(await require('./gaz').snapshot(req.query.fresh === '1')); } catch (e) { console.error('gaz', e.message); res.status(500).json({ error: 'Lecture des données de gaz impossible.' }); } });
 // Brick plant daily recap, read from the hand-filled workbook (RECAP_PRODUCTION_FILE); same no-login, office-network-only rule.
@@ -122,9 +125,10 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Unexpected server error' });
 });
 
-const port = process.env.PORT || 4000;
+const port = process.env.PORT || (STAGING ? 4001 : 4000);
 app.listen(port, () => {
   console.log(`GMAO stock connector listening on port ${port}`);
+  if (STAGING) { console.log('*** ENVIRONNEMENT DE TEST : lecture seule, sans bot Telegram, sans alertes, sans notifications push ***'); require('./gaz').start(); return; }
   startFuelAlerts();
   startDailyAlerts();
   require('./gaz').start();

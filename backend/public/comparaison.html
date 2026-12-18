@@ -51,11 +51,12 @@
   .gz-wrap { position:relative } .gz-tip { position:absolute; pointer-events:none; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 9px; font-size:12px; box-shadow:0 4px 14px rgba(0,0,0,.25); white-space:nowrap; z-index:2 } .gz-tip i,.gz-dot { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:6px }
   .gz-chart { width:100%; height:auto; display:block } .gz-chart text { fill:var(--mute); font-size:12px } .gz-leg { margin-top:4px } .gz-leg span { margin-right:14px; font-size:12px } .gz-leg i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px } .gz-leg .mute { color:var(--mute) }
   #gz-body table td,#gz-body table th { text-align:right } #gz-body table td:first-child,#gz-body table th:first-child { text-align:left } #gz-body th { cursor:default }
+  #en-table td:nth-child(2) { min-width:0; white-space:nowrap } #en-table td:first-child { white-space:normal; min-width:200px } #en-table .bar2 { display:inline-block; height:6px; background:var(--accent); border-radius:3px; vertical-align:middle; margin-left:6px }
   @media print { #bell, #bell-panel, #toasts { display:none } }
   [hidden] { display:none !important } .spacer { flex:1 }
   @media print { header nav, #dep-sub, .bar, .note { display:none } body { background:#fff; color:#000 } th { position:static } }
 </style></head><body>
-<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button><button type="button" data-t="gaz">Gaz</button></nav><button type="button" id="bell" title="Alertes" aria-label="Alertes">🔔<span id="bell-n" hidden></span></button></header>
+<header><h1>Magasin</h1><nav id="tabs" class="seg"><button type="button" data-t="stock" class="on">Entrées / sorties</button><button type="button" data-t="dep">Dépenses</button><button type="button" data-t="gaz">Gaz</button><button type="button" data-t="eng">Engins</button></nav><button type="button" id="bell" title="Alertes" aria-label="Alertes">🔔<span id="bell-n" hidden></span></button></header>
 <div id="bell-panel" class="card" hidden></div><div id="toasts"></div>
 <main id="app">
   <div class="bar">
@@ -120,6 +121,18 @@
 <main id="gaz" hidden>
   <div class="bar"><span id="gz-info" class="msg" style="margin:0"></span><span class="spacer"></span><button type="button" id="gz-reload">Actualiser</button><button type="button" id="gz-csv">Exporter (Excel/CSV)</button><button type="button" id="gz-print">Imprimer</button></div>
   <nav id="gz-nav" class="seg gz-nav"></nav><div id="gz-err" class="err"></div><div id="gz-body"></div>
+</main>
+<main id="eng" hidden>
+  <div class="bar">
+    <label>Du<input type="date" id="en-from"></label><label>Au<input type="date" id="en-to"></label>
+    <div id="en-quick" class="seg"><button type="button" data-q="month" class="on">Ce mois</button><button type="button" data-q="year">Cette année</button><button type="button" data-q="lastyear">Année précédente</button></div>
+    <label>Montants<span id="en-tax" class="seg"><button type="button" data-k="ttc" class="on">TTC</button><button type="button" data-k="ht">HT</button></span></label>
+    <label>Recherche<input id="en-q" placeholder="Engin ou matricule…" size="22"></label>
+    <span class="spacer"></span><button type="button" id="en-reload">Actualiser</button><button type="button" id="en-csv">Exporter (Excel/CSV)</button><button type="button" id="en-print">Imprimer</button>
+  </div>
+  <div id="en-err" class="err"></div><div id="en-msg" class="msg"></div>
+  <div class="tw"><table id="en-table"><thead></thead><tbody></tbody></table></div>
+  <div id="en-note" class="note">Carburant : sorties de carburant de l'engin (le bureau ne saisit que le TTC : HT = TTC ÷ (1 + TVA de l'article)). Lubrifiants et pièces : sorties magasin (BSM) liées à l'engin ; un BSM qui liste plusieurs engins est réparti à parts égales. Assurance, vignette et visite technique : ceux dont la date de début tombe dans la période (sans TVA). Les BSM non liés à un engin ne sont pas comptés.</div>
 </main>
 <script>
 // Answers are kept 5 minutes in the page: going back to a period / view already opened is instant. "Actualiser" (fresh) always asks again.
@@ -605,6 +618,62 @@ window.pcGet = (() => { const C = new Map(); const TTL = 5 * 60 * 1000;
     const blob = new Blob(['﻿' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = S.sel === 'all' ? 'gaz_postes.csv' : 'gaz_postes_' + S.sel + '.csv'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   };
+})();
+</script>
+<script>
+// Onglet Engins : coût par engin du parc roulant (carburant, lubrifiants, pièces, papiers) sur la période
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const money = (v) => Number(v).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  const pad = (n) => String(n).padStart(2, '0'); const iso = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  const E = { data: null, tax: 'ttc', sort: 'total', dir: -1, q: '', opened: false };
+  const COLS = [['engin', 'Engin', 0], ['vehicule', 'Véhicule', 0], ['litres', 'Litres', 1], ['carburant', 'Carburant', 1], ['lubrifiants', 'Lubrifiants', 1], ['pieces', 'Pièces', 1], ['assurance', 'Assurance', 1], ['vignette', 'Vignette', 1], ['visite', 'Visite tech.', 1], ['total', 'Total', 1], ['part', '% du total', 1], ['nb_bsm', 'BSM', 1]];
+  const val = (e, k) => (k === 'carburant' || k === 'lubrifiants' || k === 'pieces' || k === 'total') ? e[k + '_' + E.tax] : e[k];
+  function rows() {
+    const d = E.data; if (!d) return []; const T = d.totaux['total_' + E.tax] || 0; const q = E.q.trim().toLowerCase();
+    let r = d.engins.filter((e) => !q || (e.engin + ' ' + e.matricule + ' ' + e.vehicule).toLowerCase().includes(q)).map((e) => ({ ...e, part: T > 0 ? e['total_' + E.tax] / T * 100 : 0 }));
+    r.sort((a, b) => { const x = E.sort === 'engin' || E.sort === 'vehicule' ? String(a[E.sort]).localeCompare(String(b[E.sort])) : val(a, E.sort) - val(b, E.sort); return E.dir * x; });
+    return r;
+  }
+  function draw() {
+    const d = E.data; const thead = $('en-table').querySelector('thead'), tbody = $('en-table').querySelector('tbody');
+    thead.innerHTML = '<tr>' + COLS.map(([k, l]) => `<th data-k="${k}"${E.sort === k ? ' class="on"' : ''}>${l}${E.sort === k ? (E.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('') + '</tr>';
+    thead.querySelectorAll('th').forEach((th) => { th.onclick = () => { const k = th.dataset.k; if (E.sort === k) E.dir = -E.dir; else { E.sort = k; E.dir = (k === 'engin' || k === 'vehicule') ? 1 : -1; } draw(); }; });
+    if (!d) { tbody.innerHTML = ''; return; }
+    const r = rows(); const max = Math.max(1, ...r.map((e) => e['total_' + E.tax]));
+    tbody.innerHTML = r.length ? r.map((e) => `<tr><td title="${esc(e.engin)}">${e.rang}. ${esc(e.engin)}${e.matricule ? ' <span style="color:var(--mute)">· ' + esc(e.matricule) + '</span>' : ''}</td><td>${esc(e.vehicule)}</td>
+      <td>${Number(e.litres).toLocaleString('fr-FR', { maximumFractionDigits: 1 })}</td><td>${money(val(e, 'carburant'))}</td><td>${money(val(e, 'lubrifiants'))}</td><td>${money(val(e, 'pieces'))}</td>
+      <td>${money(e.assurance)}</td><td>${money(e.vignette)}</td><td>${money(e.visite)}</td><td><b>${money(val(e, 'total'))}</b></td><td>${e.part.toFixed(1)} %<span class="bar2" style="width:${Math.round(e['total_' + E.tax] / max * 60)}px"></span></td><td>${e.nb_bsm}</td></tr>`).join('')
+      + (() => { const T = d.totaux; const g = (k) => (k === 'carburant' || k === 'lubrifiants' || k === 'pieces' || k === 'total') ? T[k + '_' + E.tax] : T[k];
+        return `<tr class="tot"><td>TOTAL${E.q.trim() ? ' (tous les engins)' : ''}</td><td></td><td>${Number(T.litres).toLocaleString('fr-FR', { maximumFractionDigits: 1 })}</td><td>${money(g('carburant'))}</td><td>${money(g('lubrifiants'))}</td><td>${money(g('pieces'))}</td><td>${money(T.assurance)}</td><td>${money(T.vignette)}</td><td>${money(T.visite)}</td><td>${money(g('total'))}</td><td>100 %</td><td></td></tr>`; })()
+      : `<tr><td colspan="${COLS.length}" style="text-align:center;color:var(--mute)">Aucun engin avec une charge sur cette période.</td></tr>`;
+    $('en-msg').textContent = `${d.engins.length} engin(s) · du ${d.from.split('-').reverse().join('/')} au ${d.to.split('-').reverse().join('/')} · montants ${E.tax === 'ttc' ? 'TTC (avec TVA)' : 'HT (sans TVA)'}`;
+  }
+  async function load(fresh) {
+    $('en-err').textContent = ''; const from = $('en-from').value, to = $('en-to').value; if (!from || !to) return;
+    $('en-msg').textContent = 'Chargement…';
+    try { E.data = await window.pcGet(`/api/pc/engins?from=${from}&to=${to}`, fresh); draw(); } catch (e) { E.data = null; $('en-msg').textContent = ''; $('en-err').textContent = e.message; draw(); }
+  }
+  const setRange = (f, t) => { $('en-from').value = f; $('en-to').value = t; };
+  const quick = (q) => { const n = new Date(), y = n.getFullYear();
+    if (q === 'month') setRange(`${y}-${pad(n.getMonth() + 1)}-01`, iso(n)); else if (q === 'year') setRange(`${y}-01-01`, iso(n)); else setRange(`${y - 1}-01-01`, `${y - 1}-12-31`);
+    $('en-quick').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.q === q)); load(); };
+  $('en-quick').querySelectorAll('[data-q]').forEach((b) => { b.onclick = () => quick(b.dataset.q); });
+  $('en-tax').querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => { E.tax = b.dataset.k; $('en-tax').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); draw(); }; });
+  ['en-from', 'en-to'].forEach((id) => { $(id).onchange = () => { $('en-quick').querySelectorAll('button').forEach((x) => x.classList.remove('on')); load(); }; });
+  $('en-q').oninput = () => { E.q = $('en-q').value; draw(); };
+  $('en-reload').onclick = () => load(true); $('en-print').onclick = () => window.print();
+  $('en-csv').onclick = () => {
+    if (!E.data) return; const cell = (v) => { const t = String(v == null ? '' : v); return /[;"\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; }; const num = (v) => String(Math.round(Number(v) * 1000) / 1000).replace('.', ',');
+    const head = ['Rang', 'Engin', 'Matricule', 'Véhicule', 'Litres', 'Carburant', 'Lubrifiants', 'Pièces', 'Assurance', 'Vignette', 'Visite technique', 'Total', '% du total', 'BSM'];
+    const lines = [[`Coût par engin ${E.data.from} → ${E.data.to} (${E.tax.toUpperCase()})`], head].concat(rows().map((e) => [e.rang, e.engin, e.matricule, e.vehicule, num(e.litres), num(val(e, 'carburant')), num(val(e, 'lubrifiants')), num(val(e, 'pieces')), num(e.assurance), num(e.vignette), num(e.visite), num(val(e, 'total')), num(e.part), e.nb_bsm]));
+    const blob = new Blob(['\ufeff' + lines.map((l) => l.map(cell).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `engins_${E.data.from}_${E.data.to}_${E.tax}.csv`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+  document.querySelectorAll('#tabs [data-t]').forEach((b) => b.addEventListener('click', () => {
+    const on = b.dataset.t === 'eng'; $('eng').hidden = !on; if (on && !E.opened) { E.opened = true; quick('month'); }
+  }));
+  draw();
 })();
 </script>
 </body></html>
