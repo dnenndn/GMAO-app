@@ -11,14 +11,14 @@ async function enginsCout(pool, from, to) {
   const FAM_LIST = (FAMILLE_LUBRIFIANT.length ? FAMILLE_LUBRIFIANT : ['']).map((n) => "N'" + n.replace(/'/g, "''") + "'").join(', ');
   const rq = () => pool.request().input('d1', sql.Date, from).input('d2', sql.Date, to);
   const [eng, fuel, bsm, papiers] = await Promise.all([
-    rq().query(`select e.id, e.designation, e.matricule, v.designation as vehicule from engins e left join type_de_vehicule v on v.id = e.id_vehicule where isnull(e.deleted, 0) = 0`),
+    rq().query(`select e.id, e.designation, e.matricule, v.designation as vehicule, isnull(e.deleted, 0) as deleted from engins e left join type_de_vehicule v on v.id = e.id_vehicule`),
     rq().query(`select s.id_engin, sum(s.quantite) as litres, sum(s.prix_ttc) as ttc, sum(s.prix_ttc / (1 + isnull(a.tva, 0) / 100.0)) as ht
       from engin_sortie_carburant s left join engin_parc_liaison_carburant l on l.id = s.id_carbu left join article a on a.id = l.id_carburant
       where s.date between @d1 and @d2 and isnull(s.deleted, 0) = 0 group by s.id_engin`),
     rq().query(`select l.id_engin, case when lu.id_article is null then 0 else 1 end as lub, count(distinct b.id) as nb_bsm,
         sum(ba.quantite * ba.prix_ht / l.nb) as ht, sum(ba.quantite * ba.prix_ht * (1 + isnull(a.tva, 0) / 100.0) / l.nb) as ttc
       from (select x.id_bsm, x.id_engin, count(*) over (partition by x.id_bsm) as nb
-            from (select distinct be.id_bsm, e.id as id_engin from bsm_equipement be inner join engins e on e.liaison = be.id_equipement where isnull(e.deleted, 0) = 0) x) l
+            from (select distinct be.id_bsm, e.id as id_engin from bsm_equipement be inner join engins e on e.liaison = be.id_equipement) x) l
       inner join bsm b on b.id = l.id_bsm inner join bsm_article ba on ba.id_bsm = b.id inner join article a on a.id = ba.id_article
       left join (select distinct tl.id_article from tableau_article_sous_famille tl inner join sous_famille sl on sl.id = tl.id_sous_famille left join famille fl on fl.id = sl.id_famille
                  where ltrim(rtrim(sl.designation)) collate Latin1_General_CI_AI in (${LUB_LIST}) or ltrim(rtrim(fl.designation)) collate Latin1_General_CI_AI in (${FAM_LIST})) lu on lu.id_article = a.id
@@ -31,9 +31,11 @@ async function enginsCout(pool, from, to) {
         union all select id_engin, prix, 'visite' from engins_visite_technique where isnull(deleted, 0) = 0 and date_deb between @d1 and @d2) x group by id_engin, kind`)
   ]);
   const by = new Map(eng.recordset.map((e) => [e.id, {
-    id_engin: e.id, engin: (e.designation || '').trim(), matricule: (e.matricule || '').trim(), vehicule: (e.vehicule || '').trim(),
+    id_engin: e.id, engin: (e.designation || '').trim() + (Number(e.deleted) ? ' (supprimé)' : ''), matricule: (e.matricule || '').trim(), vehicule: (e.vehicule || '').trim(),
     litres: 0, carburant_ht: 0, carburant_ttc: 0, lubrifiants_ht: 0, lubrifiants_ttc: 0, pieces_ht: 0, pieces_ttc: 0, nb_bsm: 0, assurance: 0, vignette: 0, visite: 0 }]));
-  for (const x of fuel.recordset) { const e = by.get(x.id_engin); if (e) { e.litres += Number(x.litres || 0); e.carburant_ht += Number(x.ht || 0); e.carburant_ttc += Number(x.ttc || 0); } }
+  // fuel with no (known) engine still counts, so the total carburant always equals the CONSOMMATION GASOIL line of Dépenses
+  const blank = () => ({ id_engin: 0, engin: '(sans engin)', matricule: '', vehicule: '', litres: 0, carburant_ht: 0, carburant_ttc: 0, lubrifiants_ht: 0, lubrifiants_ttc: 0, pieces_ht: 0, pieces_ttc: 0, nb_bsm: 0, assurance: 0, vignette: 0, visite: 0 });
+  for (const x of fuel.recordset) { if (!by.has(x.id_engin)) { if (!by.has(0)) by.set(0, blank()); x.id_engin = 0; } const e = by.get(x.id_engin); if (e) { e.litres += Number(x.litres || 0); e.carburant_ht += Number(x.ht || 0); e.carburant_ttc += Number(x.ttc || 0); } }
   for (const x of bsm.recordset) { const e = by.get(x.id_engin); if (!e) continue; const k = Number(x.lub) === 1 ? 'lubrifiants' : 'pieces'; e[k + '_ht'] += Number(x.ht || 0); e[k + '_ttc'] += Number(x.ttc || 0); e.nb_bsm += Number(x.nb_bsm || 0); }
   for (const x of papiers.recordset) { const e = by.get(x.id_engin); if (e) e[x.kind] += Number(x.montant || 0); }
   const rows = [...by.values()].map((e) => {
