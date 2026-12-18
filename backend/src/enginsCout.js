@@ -56,7 +56,7 @@ async function handler(req, res) {
     const re = /^\d{4}-\d{2}-\d{2}$/; const now = new Date(); const pad = (n) => String(n).padStart(2, '0');
     const from = String(req.query.from || `${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`); const to = String(req.query.to || `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
     if (!re.test(from) || !re.test(to) || from > to) return res.status(400).json({ error: 'Période invalide.' });
-    const d = (x) => new Date(x + 'T00:00:00');
+    const d = (x) => new Date(x + 'T00:00:00Z');   // UTC midnight like lib.period(): a local midnight would reach SQL Server as the previous day on a UTC+1 PC
     if ((d(to) - d(from)) / 864e5 > 800) return res.status(400).json({ error: 'Période trop longue (800 jours maximum).' });
     const { getPool } = require('./db');
     res.json({ from, to, ...(await enginsCout(await getPool(), d(from), d(to))) });
