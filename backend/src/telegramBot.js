@@ -17,23 +17,39 @@ const { sql, getPool } = require('./db');
 const env = (k, d) => (process.env[k] != null && process.env[k] !== '' ? process.env[k] : d);
 const token = () => env('TELEGRAM_BOT_TOKEN', '');
 const api_base = () => env('TELEGRAM_API', 'https://api.telegram.org');
+const { AsyncLocalStorage } = require('async_hooks');
+const als = new AsyncLocalStorage();                                  // the profile of the chat being served / notified follows every await
+const curProf = () => (als.getStore() || {}).prof || 'meca';
+// Profiles: every allowed chat follows "meca" (mécanique) or "elec" (électrique & automatique): its own article filter, wording and notifications.
+// TELEGRAM_PROFILES=123456:meca,789012:elec   (a chat that is not listed gets TELEGRAM_DEFAULT_PROFILE, "meca" by default)
+const PROFILES = { meca: { name: 'mécanique' }, elec: { name: 'électrique & automatique' } };
+const normProf = (v) => (/^\s*([eé]lec|auto)/i.test(String(v || '')) ? 'elec' : 'meca');
+function profileOf(chat) {
+  for (const it of String(env('TELEGRAM_PROFILES', '')).split(/[,;\s]+/)) { const i = it.indexOf(':'); if (i > 0 && it.slice(0, i).trim() === String(chat)) return normProf(it.slice(i + 1)); }
+  return normProf(env('TELEGRAM_DEFAULT_PROFILE', 'meca'));
+}
+const loc = (text, prof) => (prof === 'elec' ? String(text).replace(/mécaniques?/g, 'élec. & auto.').replace(/Mécaniques?/g, 'Élec. & auto.') : text);   // wording of the messages for the électrique chats
+const locKb = (kb, prof) => (kb && kb.keyboard && prof === 'elec' ? { ...kb, keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : kb);
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
 // Exact names of the "mécanique" sous-familles, one per line in backend/meca-sousfamilles.txt (TELEGRAM_MECA_SOUSFAMILLES_FILE to move it)
-let sfCache = { file: '', mtime: 0, list: [] };
-function sousFamilles() {
-  const file = env('TELEGRAM_MECA_SOUSFAMILLES_FILE', path.join(__dirname, '..', 'meca-sousfamilles.txt'));
+const sfCaches = new Map();
+function sfRead(file) {
   try {
-    const mt = fs.statSync(file).mtimeMs;
-    if (sfCache.file !== file || sfCache.mtime !== mt) {
+    const mt = fs.statSync(file).mtimeMs; const c = sfCaches.get(file);
+    if (!c || c.mtime !== mt) {
       const seen = new Set(); const list = [];
       fs.readFileSync(file, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l[0] !== '#').forEach((l) => { const k = l.toLowerCase(); if (!seen.has(k)) { seen.add(k); list.push(l); } });
-      sfCache = { file, mtime: mt, list: list.slice(0, 400) };
+      sfCaches.set(file, { mtime: mt, list: list.slice(0, 400) });
     }
-    return sfCache.list;
+    return sfCaches.get(file).list;
   } catch (e) { return []; }
 }
+const sousFamilles = () => sfRead(env('TELEGRAM_MECA_SOUSFAMILLES_FILE', path.join(__dirname, '..', 'meca-sousfamilles.txt')));
+// the "électrique & automatique" profile: exact sous-famille names in backend/elec-sousfamilles.txt (TELEGRAM_ELEC_SOUSFAMILLES_FILE), and/or TELEGRAM_ELEC_MATCH (famille / sous-famille name contains)
+const sousFamillesElec = () => sfRead(env('TELEGRAM_ELEC_SOUSFAMILLES_FILE', path.join(__dirname, '..', 'elec-sousfamilles.txt')));
+const patternsElec = () => String(env('TELEGRAM_ELEC_MATCH', '')).split(',').map((x) => x.trim()).filter(Boolean).slice(0, 6);
 const lit = (v) => "N'" + String(v).replace(/'/g, "''") + "'";
 // With a sous-famille list and no explicit TELEGRAM_MECA_CODES, the article-code rule is off (the list is the definition).
 const codes = () => (/^\s*(off|none|aucun|-)\s*$/i.test(String(env('TELEGRAM_MECA_CODES', ''))) || (env('TELEGRAM_MECA_CODES', '') === '' && sousFamilles().length)) ? [] : [...new Set(String(env('TELEGRAM_MECA_CODES', DEFAULT_CODES)).split(/[\s,;]+/).map((c) => c.trim().toLowerCase()).filter((c) => /^[a-z0-9]{2,12}$/.test(c)))];
@@ -67,7 +83,7 @@ function period(k) {
 }
 
 // "mécanique" condition on an article column; bind() adds the parameters to a request
-function meca(col) {
+function mecaCond(col) {
   const parts = [];
   if (codes().length) parts.push(`exists (select 1 from article ax where ax.id = ${col} and (${codeOr()}))`);
   if (sousFamilles().length) parts.push(`exists (select 1 from tableau_article_sous_famille ts inner join sous_famille sg on sg.id = ts.id_sous_famille where ts.id_article = ${col} and ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI in (${sousFamilles().map(lit).join(', ')}))`);
@@ -77,7 +93,18 @@ function meca(col) {
   }
   return parts.length ? '(' + parts.join(' or ') + ')' : '1 = 0';
 }
-function bind(request) { request.input('ofFrom', sql.NVarChar, ofFrom()); patterns().forEach((p, i) => request.input('m' + i, sql.NVarChar, '%' + p + '%')); return request; }
+function elecCond(col) {
+  const parts = [];
+  if (sousFamillesElec().length) parts.push(`exists (select 1 from tableau_article_sous_famille te inner join sous_famille se on se.id = te.id_sous_famille where te.id_article = ${col} and ltrim(rtrim(se.designation)) collate Latin1_General_CI_AI in (${sousFamillesElec().map(lit).join(', ')}))`);
+  if (patternsElec().length) {
+    const ors = patternsElec().map((_, i) => `fe.designation collate Latin1_General_CI_AI like @e${i} or se2.designation collate Latin1_General_CI_AI like @e${i}`).join(' or ');
+    parts.push(`exists (select 1 from tableau_article_sous_famille tf inner join sous_famille se2 on se2.id = tf.id_sous_famille inner join famille fe on fe.id = se2.id_famille where tf.id_article = ${col} and (${ors}))`);
+  }
+  return parts.length ? '(' + parts.join(' or ') + ')' : '1 = 0';
+}
+// the article filter of the chat being served (mécanique or électrique & automatique)
+const meca = (col) => (curProf() === 'elec' ? elecCond(col) : mecaCond(col));
+function bind(request) { patternsElec().forEach((p, i) => request.input('e' + i, sql.NVarChar, '%' + p + '%')); request.input('ofFrom', sql.NVarChar, ofFrom()); patterns().forEach((p, i) => request.input('m' + i, sql.NVarChar, '%' + p + '%')); return request; }
 async function q(text, params = {}) {
   const pool = await getPool(); const r = bind(pool.request());
   for (const [k, v] of Object.entries(params)) r.input(k, sql.NVarChar, v == null ? null : String(v));
@@ -118,12 +145,13 @@ function chunks(text, max = 3800) {
   if (cur) out.push(cur); return out;
 }
 async function send(chat, text, kb) {
-  const parts = chunks(text);
+  const prof = profileOf(chat); kb = locKb(kb, prof); const parts = chunks(loc(text, prof));
   for (let i = 0; i < parts.length; i++) {
     await api('sendMessage', { chat_id: chat, text: parts[i], parse_mode: 'HTML', disable_web_page_preview: true, ...(i === parts.length - 1 && kb ? { reply_markup: kb } : {}) }, 20000);
   }
 }
 async function edit(chat, msgId, text, kb) {
+  const prof = profileOf(chat); text = loc(text, prof); kb = locKb(kb, prof);
   try { await api('editMessageText', { chat_id: chat, message_id: msgId, text: chunks(text)[0], parse_mode: 'HTML', disable_web_page_preview: true, ...(kb ? { reply_markup: kb } : {}) }, 20000); }
   catch (e) { if (!/not modified/i.test(e.message)) await send(chat, text, kb); }
 }
@@ -163,6 +191,7 @@ const mecaOr = () => patterns().map((_, i) => `f.designation collate Latin1_Gene
 async function emptyHint() {
   try {
     const n = Number(((await q(`select count(*) as n from article a where a.deleted = 0 and ${meca('a.id')}`))[0] || {}).n) || 0;
+    if (curProf() === 'elec') return n ? `\n(${n} article(s) élec. & auto. reconnus, aucun mouvement sur la période)` : '\n\n⚠️ <b>Le filtre « électrique & automatique » ne reconnaît aucun article.</b>\nOuvrez 🔎 <b>Filtre élec. & auto.</b> : complétez le fichier backend/elec-sousfamilles.txt (une sous-famille par ligne) puis redémarrez le serveur.';
     return n ? `\n(${n} article(s) mécaniques reconnus, aucun mouvement sur la période)` : '\n\n⚠️ <b>Le filtre « mécanique » ne reconnaît aucun article.</b>\nOuvrez 🔎 <b>Filtre mécanique</b> pour voir ce qui est reconnu (réglage TELEGRAM_MECA_CODES / TELEGRAM_MECA_MATCH dans le fichier .env).';
   } catch (e) { return ''; }
 }
@@ -260,7 +289,31 @@ async function resumeText(p) {
     + `\n✅ Réceptions d'OF : <b>${orc.nb || 0}</b>${orc.nb ? ' (' + n2(orc.qt) + ' pièces)' : ''}`;
 }
 
+async function filtreElecText() {
+  let out = head('🔎', 'Filtre « électrique & automatique »'); let found = 0;
+  const names = sousFamillesElec();
+  if (names.length) {
+    const rows = await q(`select k.n as nom, count(distinct ts.id_article) as nb from (values ${names.map((n) => '(' + lit(n) + ')').join(',')}) k(n)
+      left join sous_famille sg on ltrim(rtrim(sg.designation)) collate Latin1_General_CI_AI = k.n collate Latin1_General_CI_AI
+      left join tableau_article_sous_famille ts on ts.id_sous_famille = sg.id group by k.n order by count(distinct ts.id_article) desc`);
+    const tot = rows.reduce((x, r) => x + Number(r.nb), 0); found += tot;
+    out += `\n<b>Sous-familles</b> : ${names.length} noms dans elec-sousfamilles.txt · <b>${tot}</b> article(s)\n`;
+    out += rows.filter((r) => Number(r.nb) > 0).slice(0, 25).map((r) => `• ${esc(t(r.nom, 40))} : ${r.nb}`).join('\n') + '\n';
+    const none0 = rows.filter((r) => !Number(r.nb)).map((r) => r.nom);
+    if (none0.length) out += `\n⚠️ Noms sans article (faute de frappe ou sous-famille vide) : ${none0.map((n) => esc(n)).join(' · ')}\n`;
+  }
+  if (patternsElec().length) {
+    const ors = patternsElec().map((_, i) => `f.designation collate Latin1_General_CI_AI like @e${i} or sf.designation collate Latin1_General_CI_AI like @e${i}`).join(' or ');
+    const rows = await q(`select f.designation as famille, sf.designation as sous_famille, count(distinct tt.id_article) as nb from famille f inner join sous_famille sf on sf.id_famille = f.id inner join tableau_article_sous_famille tt on tt.id_sous_famille = sf.id where ${ors} group by f.designation, sf.designation order by f.designation, sf.designation`);
+    found += rows.length; out += `\n<b>Famille / sous-famille</b> contenant <code>${esc(patternsElec().join(', '))}</code>`;
+    rows.forEach((r) => { out += `\n• ${esc((r.famille || '').trim())} › ${esc((r.sous_famille || '').trim())} : ${r.nb} article(s)`; });
+  }
+  if (!names.length && !patternsElec().length) out += '\n⚠️ <b>Le filtre est vide.</b> Écrivez les sous-familles (une par ligne) dans le fichier backend/elec-sousfamilles.txt, ou un mot dans TELEGRAM_ELEC_MATCH (fichier .env), puis redémarrez le serveur.';
+  else if (!found) out += '\n⚠️ <b>Rien ne correspond.</b> Vérifiez l\'orthographe des noms.';
+  return out;
+}
 async function filtreText() {
+  if (curProf() === 'elec') return filtreElecText();
   let out = head('🔎', 'Filtre « mécanique »'); let found = 0;
   if (codes().length) {
     const rows = await q(`select k.c as code, count(*) as nb from article ax inner join (values ${codes().map((c) => `('${c}')`).join(',')}) k(c) on (${NORM}) collate Latin1_General_CI_AI like '%-' + k.c + '-%' where ax.deleted = 0 group by k.c order by count(*) desc`);
@@ -294,6 +347,7 @@ async function filtreText() {
 }
 
 const HELP = `ℹ️ <b>Bot Magasin / Atelier</b>
+Profil de cette conversation : <b>{PROFIL}</b>
 
 Tout se fait avec les boutons du menu en bas de l'écran.
 
@@ -311,6 +365,7 @@ Si le menu a disparu, envoyez n'importe quel message : il revient.`;
 
 // ---------- commands
 const TEXT_CMD = { '📋 OF': 'of', '📋 OF en cours': 'of', '🔎 Filtre mécanique': 'filtre', '🔧 BSM mécanique': 'bsm', '📦 Sorties magasin': 'sorties', '📥 Réceptions': 'receptions', '📊 Résumé du jour': 'resume', '🔔 Notifications': 'alertes', '🔔 Alertes': 'alertes', 'ℹ️ Aide': 'aide' };
+Object.keys(TEXT_CMD).forEach((k) => { const v = loc(k, 'elec'); if (v !== k) TEXT_CMD[v] = TEXT_CMD[k]; });   // the same buttons, worded for the électrique chats
 const PERIOD_CMDS = { bsm: bsmText, sorties: sortiesText, receptions: receptionsText, resume: resumeText };
 
 async function render(cmd, arg) {
@@ -321,7 +376,7 @@ async function render(cmd, arg) {
 }
 
 async function handleCommand(chat, cmd, msgId, arg) {
-  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, HELP.replace('{OF_FROM}', fmtD(ofFrom())), MENU);
+  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, HELP.replace('{OF_FROM}', fmtD(ofFrom())).replace('{PROFIL}', PROFILES[curProf()].name), MENU);
   if (cmd === 'alertes' || cmd === 'notifications') {
     if (arg === 'on') setNotif(chat, 'all'); else if (arg === 'off') setNotif(chat, 'none');
     const pn = notifPanel(chat); if (msgId) return edit(chat, msgId, pn.text, pn.kb);
@@ -339,6 +394,10 @@ async function handleCommand(chat, cmd, msgId, arg) {
 }
 
 async function onUpdate(u) {
+  const m0 = u.message || (u.callback_query && u.callback_query.message);
+  return als.run({ prof: m0 ? profileOf(String(m0.chat.id)) : 'meca' }, () => onUpdateInner(u));
+}
+async function onUpdateInner(u) {
   const cb = u.callback_query; const msg = u.message || (cb && cb.message);
   if (!msg) return;
   const chat = String(msg.chat.id);
@@ -377,7 +436,8 @@ async function baseline() {
 // Announce the documents whose id is above the last one seen. A document whose lines are not saved yet (the desktop saves the header, then the lines)
 // is waited for up to 10 minutes. `seen.max` only moves up as far as everything below it has been dealt with.
 const waiting = new Map();
-async function news(kind, table, fetchRows, format, extra, dateOf) {
+async function news(kind0, table, fetchRows, format, extra, dateOf) {
+  const kind = (curProf() === 'elec' ? 'elec:' : '') + kind0;   // each profile has its own position
   const st = loadState(); const out = [];
   if (!st.seen[kind]) { st.seen[kind] = { max: Number((await q(MAXI(table)))[0].m) || 0, above: [] }; saveState(); return out; }
   const s = st.seen[kind];
@@ -402,27 +462,29 @@ async function news(kind, table, fetchRows, format, extra, dateOf) {
   s.max = max; s.above = [...above].filter((i) => i > max); saveState();
   // flood guard: more than TELEGRAM_MAX_NEW documents of one kind in one poll is not "new" activity (lost position, long stop...): one summary line instead
   const cap = Number(env('TELEGRAM_MAX_NEW', 15)) || 15;
-  if (out.length > cap) return [`ℹ️ ${out.length} documents (${kind.toUpperCase()}) ajoutés depuis la dernière vérification : non détaillés. Utilisez le menu pour les consulter.`];
+  if (out.length > cap) return [`ℹ️ ${out.length} documents (${kind0.toUpperCase()}) ajoutés depuis la dernière vérification : non détaillés. Utilisez le menu pour les consulter.`];
   return out;
 }
 
 const touched = new Set();
-async function pollNews() {
-  const msgs = []; touched.clear();
+// part: 'art' = the documents filtered by article (BSM, réceptions, BRM: run once per profile), 'com' = the rest (OF, état: same for every chat)
+async function pollNews(part) {
+  const art = part !== 'com', com = part !== 'art'; const msgs = []; if (com) touched.clear();
   const mecaLines = (table, lineTbl, key, cols) => async (ids) => q(`select h.id, ${cols} from ${table} h inner join ${lineTbl} l on l.${key} = h.id inner join article a on a.id = l.id_article ${table === 'bsm' ? 'left join utilisateur u on u.id = h.createur left join intervenant i on i.id = h.id_receptionniste' : 'left join commande c on c.id = l.id_commande left join fournisseur f on f.id = c.id_fournisseur left join utilisateur u on u.id = h.reception_par'}
     where h.id in (${ids.join(',')}) and ${meca('l.id_article')} ${table === 'bsm' ? 'and l.quantite <> 0' : ''} order by h.id`);
   const tag = (k) => (arr) => arr.map((text) => ({ kind: k, text }));
-  msgs.push(...tag('bsm')(await news('bsm', 'bsm', mecaLines('bsm', 'bsm_article', 'id_bsm', 'h.date_bsm, h.heure_bsm, h.n_ot, h.type_stock, u.login as createur, i.nom as receptionniste, a.code_article, a.designation, l.quantite'),
+  if (art) msgs.push(...tag('bsm')(await news('bsm', 'bsm', mecaLines('bsm', 'bsm_article', 'id_bsm', 'h.date_bsm, h.heure_bsm, h.n_ot, h.type_stock, u.login as createur, i.nom as receptionniste, a.code_article, a.designation, l.quantite'),
     (id, ls) => { const r = ls[0]; return `🔧 <b>Nouveau BSM mécanique n° ${id}</b>\n<i>${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.date_bsm)));
-  msgs.push(...tag('rec')(await news('rec', 'reception', mecaLines('reception', 'reception_article', 'id_reception', 'isnull(h.date_reel, h.date_reception) as d, h.heure_reception, f.nom as fournisseur, c.n_commande, u.login as createur, a.code_article, a.designation, l.qt_recu, l.qt_mauvais_etat'),
+  if (art) msgs.push(...tag('rec')(await news('rec', 'reception', mecaLines('reception', 'reception_article', 'id_reception', 'isnull(h.date_reel, h.date_reception) as d, h.heure_reception, f.nom as fournisseur, c.n_commande, u.login as createur, a.code_article, a.designation, l.qt_recu, l.qt_mauvais_etat'),
     (id, ls) => { const r = ls[0]; return `📥 <b>Nouvelle réception mécanique n° ${id}</b>\n<i>${fmtD(r.d)} ${fmtT(r.heure_reception)}${r.fournisseur ? ' · ' + esc(r.fournisseur) : ''}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.d)));
-  msgs.push(...tag('of')(await news('of', 'atelier_creer', async (ids) => q(`select a.id, a.n_of, a.quantite, a.date_prevu, a.etat, art.designation, art.code_article, u.login as createur from atelier_creer a left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where a.id in (${ids.join(',')})`),
+  if (com) msgs.push(...tag('of')(await news('of', 'atelier_creer', async (ids) => q(`select a.id, a.n_of, a.quantite, a.date_prevu, a.etat, art.designation, art.code_article, u.login as createur from atelier_creer a left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where a.id in (${ids.join(',')})`),
     (id, [r]) => `📋 <b>Nouvel OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))} <code>${esc(r.code_article || '')}</code>\n  Quantité <b>${n2(r.quantite)}</b>${r.date_prevu ? ' · prévu le ' + fmtD(r.date_prevu) : ''}${r.createur ? '\n  <i>saisi par ' + esc(r.createur) + '</i>' : ''}`, "isnull(date_consultation, date_prevu) >= cast(@ofFrom as date)")));
-  msgs.push(...tag('ofr')(await news('ofr', 'atelier_reception', async (ids) => q(`select r.id, r.id_atelier, r.qt_recu, r.date_reception, a.n_of, a.quantite, isnull(a.etat, '') as etat, art.designation, u.login as createur, (select sum(qt_recu) from atelier_reception where id_atelier = a.id) as total from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where r.id in (${ids.join(',')})`),
+  if (com) msgs.push(...tag('ofr')(await news('ofr', 'atelier_reception', async (ids) => q(`select r.id, r.id_atelier, r.qt_recu, r.date_reception, a.n_of, a.quantite, isnull(a.etat, '') as etat, art.designation, u.login as createur, (select sum(qt_recu) from atelier_reception where id_atelier = a.id) as total from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where r.id in (${ids.join(',')})`),
     (id, [r]) => touched.add(r.id_atelier) && `✅ <b>Réception sur l'OF ${esc(r.n_of)}</b>\n  • ${esc(t(r.designation, 44))}\n  +<b>${n2(r.qt_recu)}</b> reçu(s) · total ${n2(r.total)} / ${n2(r.quantite)} · <b>${esc(r.etat || '—')}</b>${r.createur ? `\n  <i>OF saisi par ${esc(r.createur)}</i>` : ''}`, "id_atelier in (select a.id from atelier_creer a where " + OF_RANGE + ")", (r) => r.date_reception)));
-  msgs.push(...tag('brm')(await news('brm', 'brm', async (ids) => q(`select h.id, h.date_retour, u.login as createur, a.code_article, a.designation, l.quantite from brm h inner join brm_article l on l.id_brm = h.id inner join article a on a.id = l.id_article left join utilisateur u on u.id = h.retour_par where h.id in (${ids.join(',')}) and ${meca('l.id_article')} and l.quantite <> 0 order by h.id`),
+  if (art) msgs.push(...tag('brm')(await news('brm', 'brm', async (ids) => q(`select h.id, h.date_retour, u.login as createur, a.code_article, a.designation, l.quantite from brm h inner join brm_article l on l.id_brm = h.id inner join article a on a.id = l.id_article left join utilisateur u on u.id = h.retour_par where h.id in (${ids.join(',')}) and ${meca('l.id_article')} and l.quantite <> 0 order by h.id`),
     (id, ls) => `↩️ <b>Nouveau retour magasin mécanique (BRM) n° ${id}</b>\n<i>${fmtD(ls[0].date_retour)}${ls[0].createur ? ' · saisi par ' + esc(ls[0].createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''), undefined, (r) => r.date_retour)));
   // an OF changes état (without a réception being entered through the bot's own "réception" message above)
+  if (!com) return msgs;
   const st = loadState(); const known = st.ofEtat || null;
   const cur = await q(`select a.id, a.n_of, isnull(a.etat, '') as etat, a.quantite, art.designation, u.login as createur, isnull((select sum(qt_recu) from atelier_reception where id_atelier = a.id), 0) as recu from atelier_creer a left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where (isnull(a.etat, '') <> 'Soldé'${known && Object.keys(known).length ? ` or a.id in (${Object.keys(known).map(Number).filter(Number.isInteger).slice(0, 2000).join(',')})` : ''}) and ${OF_RANGE}`);
   const next = {};
@@ -437,7 +499,7 @@ async function pollNews() {
 
 async function broadcast(items) {
   for (const chat of allowed()) {
-    for (const it of items) { if (!kindOn(chat, it.kind)) continue; try { await send(chat, it.text); } catch (e) { console.error('telegram send', chat, e.message); } }
+    for (const it of items) { if (!kindOn(chat, it.kind) || (it.prof && it.prof !== profileOf(chat))) continue; try { await send(chat, it.text); } catch (e) { console.error('telegram send', chat, e.message); } }
   }
 }
 
@@ -445,13 +507,16 @@ async function tick() {
   if (inPoll) return; inPoll = true;
   try {
     await baseline();
-    const msgs = await pollNews(); if (msgs.length) await broadcast(msgs);
+    const profs = [...new Set([...allowed()].map(profileOf))]; if (!profs.length) profs.push('meca');
+    const msgs = await pollNews('com');
+    for (const prof of profs) msgs.push(...(await als.run({ prof }, () => pollNews('art'))).map((m) => ({ ...m, prof })));
+    if (msgs.length) await broadcast(msgs);
     const st = loadState(); const now = new Date(); const [hh, mm] = String(env('TELEGRAM_DAILY_AT', '17:30')).split(':').map(Number);
     const due = now.getHours() * 60 + now.getMinutes() >= hh * 60 + (mm || 0);
     if (due && st.lastDaily !== iso(now) && now.getDay() !== 0) {
       st.lastDaily = iso(now); saveState();
-      const late = await ofText('late'); const sum = await resumeText(period('today'));
-      await broadcast([{ kind: 'daily', text: sum + '\n\n' + late }]);
+      const late = await ofText('late');
+      for (const prof of profs) { const sum = await als.run({ prof }, () => resumeText(period('today'))); await broadcast([{ kind: 'daily', prof, text: sum + '\n\n' + late }]); }
     }
   } catch (e) { console.error('telegram poll error:', e.message); } finally { inPoll = false; }
 }
@@ -489,4 +554,4 @@ async function start() {
 }
 function stop() { running = false; if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, _t: { meca, codes, sousFamilles, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };
+module.exports = { start, stop, _t: { als, profileOf, meca, codes, sousFamilles, onUpdate, tick, period, ofText, resumeText, bsmText, news, loadState, send, baseline } };

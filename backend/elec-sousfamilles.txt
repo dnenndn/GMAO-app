@@ -1,0 +1,6 @@
+# Sous-familles du profil « électrique & automatique » (Telegram).
+# Une sous-famille par ligne, nom EXACT (majuscules / accents indifférents). Les lignes commençant par # sont ignorées.
+# Exemple :
+# CONTACTEURS
+# RELAIS
+# Après modification : redémarrer le serveur. Bouton « 🔎 Filtre élec. & auto. » du bot = vérification (noms sans article signalés).
