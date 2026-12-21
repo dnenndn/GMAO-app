@@ -200,9 +200,12 @@ async function emptyHint() {
   } catch (e) { return ''; }
 }
 
+// storage location of the article (desktop: Paramètres article > Emplacement), shown on every BSM line
+const EMPL = `(select top 1 pe.designation from tableau_article_emplacement te inner join parametre_emplacement_article pe on pe.id = te.id_emplacement where te.id_article = a.id) as empl`;
+const emplTxt = (l) => (l.empl && String(l.empl).trim() ? ` · 📍 ${esc(String(l.empl).trim())}` : '');
 async function bsmText(p) {
   const rows = await q(`select top 600 b.id, b.date_bsm, b.heure_bsm, b.n_ot, b.type_stock, u.login as createur, i.nom as receptionniste,
-      a.code_article, a.designation, ba.quantite
+      a.code_article, a.designation, ba.quantite, ${EMPL}
     from bsm b inner join bsm_article ba on ba.id_bsm = b.id inner join article a on a.id = ba.id_article
     left join utilisateur u on u.id = b.createur left join intervenant i on i.id = b.id_receptionniste
     where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}
@@ -212,7 +215,7 @@ async function bsmText(p) {
   if (!by.size) return out + none + await emptyHint();
   [...by.values()].slice(0, 12).forEach(({ r, lines }) => {
     out += `\n<b>BSM n° ${r.id}</b> · ${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}\n<i>${esc(r.type_stock || '')}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n`;
-    lines.slice(0, 8).forEach((l) => { out += `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>\n`; });
+    lines.slice(0, 8).forEach((l) => { out += `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>${emplTxt(l)}\n`; });
     if (lines.length > 8) out += `  … et ${lines.length - 8} autre(s) ligne(s)\n`;
   });
   if (by.size > 12) out += `\n… et ${by.size - 12} autre(s) BSM (réduisez la période ou ouvrez /comparaison).`;
@@ -484,8 +487,8 @@ async function pollNews(part) {
   const mecaLines = (table, lineTbl, key, cols) => async (ids) => q(`select h.id, ${cols} from ${table} h inner join ${lineTbl} l on l.${key} = h.id inner join article a on a.id = l.id_article ${table === 'bsm' ? 'left join utilisateur u on u.id = h.createur left join intervenant i on i.id = h.id_receptionniste' : 'left join commande c on c.id = l.id_commande left join fournisseur f on f.id = c.id_fournisseur left join utilisateur u on u.id = h.reception_par'}
     where h.id in (${ids.join(',')}) and ${meca('l.id_article')} ${table === 'bsm' ? 'and l.quantite <> 0' : ''} order by h.id`);
   const tag = (k) => (arr) => arr.map((text) => ({ kind: k, text }));
-  if (art) msgs.push(...tag('bsm')(await news('bsm', 'bsm', mecaLines('bsm', 'bsm_article', 'id_bsm', 'h.date_bsm, h.heure_bsm, h.n_ot, h.type_stock, u.login as createur, i.nom as receptionniste, a.code_article, a.designation, l.quantite'),
-    (id, ls) => { const r = ls[0]; return `🔧 <b>Nouveau BSM mécanique n° ${id}</b>\n<i>${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.date_bsm)));
+  if (art) msgs.push(...tag('bsm')(await news('bsm', 'bsm', mecaLines('bsm', 'bsm_article', 'id_bsm', 'h.date_bsm, h.heure_bsm, h.n_ot, h.type_stock, u.login as createur, i.nom as receptionniste, a.code_article, a.designation, l.quantite, ' + EMPL),
+    (id, ls) => { const r = ls[0]; return `🔧 <b>Nouveau BSM mécanique n° ${id}</b>\n<i>${fmtD(r.date_bsm)} ${fmtT(r.heure_bsm)}${r.n_ot ? ' · OT ' + esc(r.n_ot) : ''}${r.receptionniste ? ' · pour ' + esc(r.receptionniste) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> × <b>${n2(l.quantite)}</b>${emplTxt(l)}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.date_bsm)));
   if (art) msgs.push(...tag('rec')(await news('rec', 'reception', mecaLines('reception', 'reception_article', 'id_reception', 'isnull(h.date_reel, h.date_reception) as d, h.heure_reception, f.nom as fournisseur, c.n_commande, u.login as createur, a.code_article, a.designation, l.qt_recu, l.qt_mauvais_etat'),
     (id, ls) => { const r = ls[0]; return `📥 <b>Nouvelle réception mécanique n° ${id}</b>\n<i>${fmtD(r.d)} ${fmtT(r.heure_reception)}${r.fournisseur ? ' · ' + esc(r.fournisseur) : ''}${r.n_commande ? ' · commande ' + esc(r.n_commande) : ''}${r.createur ? ' · saisi par ' + esc(r.createur) : ''}</i>\n` + ls.slice(0, 10).map((l) => `  • ${esc(t(l.designation, 40))} <code>${esc(l.code_article)}</code> : <b>${n2(l.qt_recu)}</b>${Number(l.qt_mauvais_etat) > 0 ? ` ⚠️ ${n2(l.qt_mauvais_etat)} en mauvais état` : ''}`).join('\n') + (ls.length > 10 ? `\n  … et ${ls.length - 10} autre(s)` : ''); }, undefined, (r) => r.d)));
   if (com) msgs.push(...tag('of')(await news('of', 'atelier_creer', async (ids) => q(`select a.id, a.n_of, a.quantite, a.date_prevu, a.etat, art.designation, art.code_article, u.login as createur from atelier_creer a left join article art on art.id = a.id_article left join utilisateur u on u.id = a.createur where a.id in (${ids.join(',')})`),
