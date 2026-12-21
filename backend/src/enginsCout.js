@@ -6,7 +6,7 @@
 const { sql } = require('./db');
 const r3 = (x) => Math.round(Number(x || 0) * 1000) / 1000;
 
-async function enginsCout(pool, from, to) {
+async function enginsCout(pool, from, to, opts) {
   const { LUB_LIST, FAMILLE_LUBRIFIANT } = require('./routes/achats').lubSql;
   const FAM_LIST = (FAMILLE_LUBRIFIANT.length ? FAMILLE_LUBRIFIANT : ['']).map((n) => "N'" + n.replace(/'/g, "''") + "'").join(', ');
   const rq = () => pool.request().input('d1', sql.Date, from).input('d2', sql.Date, to);
@@ -38,12 +38,13 @@ async function enginsCout(pool, from, to) {
   for (const x of fuel.recordset) { if (!by.has(x.id_engin)) { if (!by.has(0)) by.set(0, blank()); x.id_engin = 0; } const e = by.get(x.id_engin); if (e) { e.litres += Number(x.litres || 0); e.carburant_ht += Number(x.ht || 0); e.carburant_ttc += Number(x.ttc || 0); } }
   for (const x of bsm.recordset) { const e = by.get(x.id_engin); if (!e) continue; const k = Number(x.lub) === 1 ? 'lubrifiants' : 'pieces'; e[k + '_ht'] += Number(x.ht || 0); e[k + '_ttc'] += Number(x.ttc || 0); e.nb_bsm += Number(x.nb_bsm || 0); }
   for (const x of papiers.recordset) { const e = by.get(x.id_engin); if (e) e[x.kind] += Number(x.montant || 0); }
+  // opts.all (PC page): every active engin is listed, even with no cost in the period
   const rows = [...by.values()].map((e) => {
     const papiers = e.assurance + e.vignette + e.visite;
     const o = { ...e, papiers, total_ht: e.carburant_ht + e.lubrifiants_ht + e.pieces_ht + papiers, total_ttc: e.carburant_ttc + e.lubrifiants_ttc + e.pieces_ttc + papiers };
     for (const k of Object.keys(o)) if (typeof o[k] === 'number' && k !== 'id_engin' && k !== 'nb_bsm') o[k] = r3(o[k]);
     return o;
-  }).filter((e) => e.total_ht > 0 || e.total_ttc > 0 || e.litres > 0).sort((a, b) => b.total_ttc - a.total_ttc || a.engin.localeCompare(b.engin));
+  }).filter((e) => e.total_ht > 0 || e.total_ttc > 0 || e.litres > 0 || (opts && opts.all && e.id_engin && !/\(supprimé\)$/.test(e.engin))).sort((a, b) => b.total_ttc - a.total_ttc || a.engin.localeCompare(b.engin));
   rows.forEach((e, i) => { e.rang = i + 1; });
   const sum = (k) => r3(rows.reduce((t, e) => t + e[k], 0));
   const totaux = {}; for (const k of ['litres', 'carburant_ht', 'carburant_ttc', 'lubrifiants_ht', 'lubrifiants_ttc', 'pieces_ht', 'pieces_ttc', 'assurance', 'vignette', 'visite', 'papiers', 'total_ht', 'total_ttc']) totaux[k] = sum(k);
@@ -59,7 +60,7 @@ async function handler(req, res) {
     const d = (x) => new Date(x + 'T00:00:00Z');   // UTC midnight like lib.period(): a local midnight would reach SQL Server as the previous day on a UTC+1 PC
     if ((d(to) - d(from)) / 864e5 > 800) return res.status(400).json({ error: 'Période trop longue (800 jours maximum).' });
     const { getPool } = require('./db');
-    res.json({ from, to, ...(await enginsCout(await getPool(), d(from), d(to))) });
+    res.json({ from, to, ...(await enginsCout(await getPool(), d(from), d(to), { all: true })) });
   } catch (e) { console.error('engins cout error:', e.message); res.status(500).json({ error: 'Erreur serveur.' }); }
 }
 module.exports = { enginsCout, handler };
