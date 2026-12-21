@@ -4,3 +4,58 @@
 # CONTACTEURS
 # RELAIS
 # Après modification : redémarrer le serveur. Bouton « 🔎 Filtre élec. & auto. » du bot = vérification (noms sans article signalés).
+Adaptateur
+AFFICHEUR
+CARTE MEMOIRE
+CPU
+Divers automatique
+MODULE DE SECURITE
+MODULE MANQUE PHASE
+MODULE PT 100
+MODULE STATION
+panel
+RACK
+ROBOT
+sitop
+VARIATEUR
+BARETTE DE JONCTION
+bobine
+BOUTON
+BRIDE
+BUSBAR
+Cable
+capteur
+CHEMAIN DE CABLE PLASTIQUE
+COFFRET
+collier colson
+condensateur
+connecteur
+contact oxiliaire & contacteur
+cosse
+COVER
+DEMAREUR PROGRESSIVE
+disjoncteur
+DIVERS ELECTRIQUE
+ELECTROVANNE
+EMBOUT
+ENCODEUR
+fil
+frein moteur électrique
+fusible & porte fusible
+INTERRUPTEUR
+LAMPE
+MOTEUR
+PLATINE
+presse étoupe
+PROJECTEUR
+REFLECTEUR
+reglette
+relai & porte relais
+REPEATER
+RÉSISTANCE
+SELECTEUR
+SWITCHEUR
+TEMPORISATEUR
+Transformateur
+TUBE GORGE
+VENTILATEUR MOTEUR
