@@ -29,7 +29,7 @@ function profileOf(chat) {
   return normProf(env('TELEGRAM_DEFAULT_PROFILE', 'meca'));
 }
 const loc = (text, prof) => (prof === 'elec' ? String(text).replace(/mécaniques?/g, 'élec. & auto.').replace(/Mécaniques?/g, 'Élec. & auto.') : text);   // wording of the messages for the électrique chats
-const locKb = (kb, prof) => (kb === MENU && prof === 'elec' ? locKb(MENU_ELEC, prof) : kb && kb.keyboard && prof === 'elec' ? { ...kb, keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : kb);
+const locKb = (kb, prof) => (kb === MENU && prof === 'elec' ? locKb(MENU_ELEC, prof) : kb && prof === 'elec' && (kb.keyboard || kb.inline_keyboard) ? { ...kb, ...(kb.keyboard ? { keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : {}), ...(kb.inline_keyboard ? { inline_keyboard: kb.inline_keyboard.map((r) => r.map((b) => ({ ...b, text: loc(b.text, prof) }))) } : {}) } : kb);
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
