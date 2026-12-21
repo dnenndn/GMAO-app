@@ -29,7 +29,7 @@ function profileOf(chat) {
   return normProf(env('TELEGRAM_DEFAULT_PROFILE', 'meca'));
 }
 const loc = (text, prof) => (prof === 'elec' ? String(text).replace(/mécaniques?/g, 'élec. & auto.').replace(/Mécaniques?/g, 'Élec. & auto.') : text);   // wording of the messages for the électrique chats
-const locKb = (kb, prof) => (kb && kb.keyboard && prof === 'elec' ? { ...kb, keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : kb);
+const locKb = (kb, prof) => (kb === MENU && prof === 'elec' ? locKb(MENU_ELEC, prof) : kb && kb.keyboard && prof === 'elec' ? { ...kb, keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : kb);
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
@@ -134,6 +134,9 @@ async function api(method, body, timeoutMs = 35000) {
 }
 const MENU = { keyboard: [['📋 OF', '📊 Résumé du jour'], ['🔧 BSM mécanique', '📦 Sorties magasin'], ['📥 Réceptions', '🔔 Notifications'], ['🔎 Filtre mécanique', 'ℹ️ Aide']], resize_keyboard: true, is_persistent: true };
 const periodKb = (cmd, cur) => ({ inline_keyboard: [Object.entries(PERIODS).map(([k, l]) => ({ text: (k === cur ? '• ' : '') + l, callback_data: `p:${cmd}:${k}` }))] });
+// the électrique & automatique chats have no OF at all: neither the button nor the OF notifications
+const MENU_ELEC = { keyboard: [['📊 Résumé du jour', '🔧 BSM mécanique'], ['📦 Sorties magasin', '📥 Réceptions'], ['🔔 Notifications', '🔎 Filtre mécanique'], ['ℹ️ Aide']], resize_keyboard: true, is_persistent: true };
+const OF_KINDS = ['of', 'ofr', 'etat'];
 const OF_MODES = [['open', 'En cours'], ['late', 'En retard'], ['partial', 'Partiellement soldés'], ['done', 'Soldés (30 j)'], ['other', 'Autres états'], ['all', 'Tous']];
 const ofKb = (cur) => ({ inline_keyboard: [0, 2, 4].map((i) => OF_MODES.slice(i, i + 2).map(([k, l]) => ({ text: (k === cur ? '• ' : '') + l, callback_data: `o:${k}` }))) });
 
@@ -167,12 +170,13 @@ function saveState() { try { fs.writeFileSync(stateFile(), JSON.stringify(state,
 const alertsOn = (chat) => (loadState().chats[chat] || {}).alerts !== false;
 // every automatic message belongs to one kind; each chat can switch each kind on or off
 const KINDS = [['bsm', '🔧 BSM mécanique'], ['rec', '📥 Réceptions mécaniques'], ['brm', '↩️ Retours magasin (BRM)'], ['of', '📋 Nouveaux OF'], ['ofr', "✅ Réceptions sur OF"], ['etat', "🔄 Changements d'état d'OF"], ['daily', '📊 Résumé quotidien']];
+const kindsFor = (chat) => (profileOf(chat) === 'elec' ? KINDS.filter(([k]) => !OF_KINDS.includes(k)) : KINDS);
 const kindOn = (chat, k) => alertsOn(chat) && !((loadState().chats[chat] || {}).off || {})[k];
 function notifPanel(chat) {
-  const on = KINDS.filter(([k]) => kindOn(chat, k)).length;
-  const text = head('🔔', 'Notifications', alertsOn(chat) ? `${on} sur ${KINDS.length} activée(s) pour cette conversation` : 'toutes coupées pour cette conversation')
+  const KS = kindsFor(chat); const on = KS.filter(([k]) => kindOn(chat, k)).length;
+  const text = head('🔔', 'Notifications', alertsOn(chat) ? `${on} sur ${KS.length} activée(s) pour cette conversation` : 'toutes coupées pour cette conversation')
     + '\nAppuyez sur un type pour l\'activer (✅) ou le couper (🔕).';
-  const rows = KINDS.map(([k, l]) => [{ text: `${kindOn(chat, k) ? '✅' : '🔕'} ${l}`, callback_data: `n:${k}` }]);
+  const rows = KS.map(([k, l]) => [{ text: `${kindOn(chat, k) ? '✅' : '🔕'} ${l}`, callback_data: `n:${k}` }]);
   rows.push([{ text: '✅ Tout activer', callback_data: 'n:all' }, { text: '🔕 Tout couper', callback_data: 'n:none' }]);
   return { text, kb: { inline_keyboard: rows } };
 }
@@ -280,13 +284,14 @@ async function resumeText(p) {
   const pr = { from: p.from, to: p.to };
   const b = await one(`select count(distinct b.id) as nb, count(*) as lignes from bsm_article ba inner join bsm b on b.id = ba.id_bsm where b.date_bsm between cast(@from as date) and cast(@to as date) and ba.quantite <> 0 and ${meca('ba.id_article')}`, pr);
   const r = await one(`select count(distinct r.id) as nb, count(*) as lignes, sum(case when ra.qt_mauvais_etat > 0 then 1 else 0 end) as mauvais from reception r inner join reception_article ra on ra.id_reception = r.id where isnull(r.date_reel, r.date_reception) between cast(@from as date) and cast(@to as date) and ${meca('ra.id_article')}`, pr);
-  const o = await one(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a where ${OF_RANGE}`);
-  const orc = await one(`select count(*) as nb, sum(r.qt_recu) as qt from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier where r.date_reception between cast(@from as date) and cast(@to as date) and ${OF_RANGE}`, pr);
+  const elec = curProf() === 'elec';
+  const o = elec ? {} : await one(`select sum(case when isnull(a.etat, '') <> 'Soldé' then 1 else 0 end) as ouverts, sum(case when isnull(a.etat, '') <> 'Soldé' and a.date_prevu < cast(getdate() as date) then 1 else 0 end) as retard from atelier_creer a where ${OF_RANGE}`);
+  const orc = elec ? {} : await one(`select count(*) as nb, sum(r.qt_recu) as qt from atelier_reception r inner join atelier_creer a on a.id = r.id_atelier where r.date_reception between cast(@from as date) and cast(@to as date) and ${OF_RANGE}`, pr);
   return head('📊', 'Résumé', p.label)
     + `\n🔧 BSM mécanique : <b>${b.nb || 0}</b> (${b.lignes || 0} ligne(s))`
     + `\n📥 Réceptions mécaniques : <b>${r.nb || 0}</b> (${r.lignes || 0} ligne(s))${Number(r.mauvais) > 0 ? ` · ⚠️ ${r.mauvais} avec articles en mauvais état` : ''}`
-    + `\n📋 OF : <b>${o.ouverts || 0}</b> ouvert(s), <b>${o.retard || 0}</b> en retard${Number(o.retard) > 0 ? ' ⏰' : ''}`
-    + `\n✅ Réceptions d'OF : <b>${orc.nb || 0}</b>${orc.nb ? ' (' + n2(orc.qt) + ' pièces)' : ''}`;
+    + (elec ? '' : `\n📋 OF : <b>${o.ouverts || 0}</b> ouvert(s), <b>${o.retard || 0}</b> en retard${Number(o.retard) > 0 ? ' ⏰' : ''}`
+      + `\n✅ Réceptions d'OF : <b>${orc.nb || 0}</b>${orc.nb ? ' (' + n2(orc.qt) + ' pièces)' : ''}`);
 }
 
 async function filtreElecText() {
@@ -370,13 +375,19 @@ const PERIOD_CMDS = { bsm: bsmText, sorties: sortiesText, receptions: receptions
 
 async function render(cmd, arg) {
   if (PERIOD_CMDS[cmd]) { const k = PERIODS[arg] ? arg : 'today'; return { text: await PERIOD_CMDS[cmd](period(k)), kb: periodKb(cmd, k) }; }
+  if ((cmd === 'of' || cmd === 'retard') && curProf() === 'elec') return null;   // no OF for the électrique chats
   if (cmd === 'of' || cmd === 'retard') { const m = cmd === 'retard' ? 'late' : (OF_MODES.some(([k]) => k === arg) ? arg : 'open'); return { text: await ofText(m), kb: ofKb(m) }; }
   if (cmd === 'filtre') return { text: await filtreText() };
   return null;
 }
 
+function helpText() {
+  let h = HELP.replace('{OF_FROM}', fmtD(ofFrom())).replace('{PROFIL}', PROFILES[curProf()].name);
+  if (curProf() === 'elec') h = h.replace(/📋 <b>OF<\/b>[^\n]*\n/, '').replace(', nouvel OF, réception d\'OF, changement d\'état d\'OF', '');
+  return h;
+}
 async function handleCommand(chat, cmd, msgId, arg) {
-  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, HELP.replace('{OF_FROM}', fmtD(ofFrom())).replace('{PROFIL}', PROFILES[curProf()].name), MENU);
+  if (cmd === 'start' || cmd === 'aide' || cmd === 'help') return send(chat, helpText(), MENU);
   if (cmd === 'alertes' || cmd === 'notifications') {
     if (arg === 'on') setNotif(chat, 'all'); else if (arg === 'off') setNotif(chat, 'none');
     const pn = notifPanel(chat); if (msgId) return edit(chat, msgId, pn.text, pn.kb);
@@ -499,7 +510,7 @@ async function pollNews(part) {
 
 async function broadcast(items) {
   for (const chat of allowed()) {
-    for (const it of items) { if (!kindOn(chat, it.kind) || (it.prof && it.prof !== profileOf(chat))) continue; try { await send(chat, it.text); } catch (e) { console.error('telegram send', chat, e.message); } }
+    for (const it of items) { if (!kindOn(chat, it.kind) || (profileOf(chat) === 'elec' && OF_KINDS.includes(it.kind)) || (it.prof && it.prof !== profileOf(chat))) continue; try { await send(chat, it.text); } catch (e) { console.error('telegram send', chat, e.message); } }
   }
 }
 
@@ -516,7 +527,7 @@ async function tick() {
     if (due && st.lastDaily !== iso(now) && now.getDay() !== 0) {
       st.lastDaily = iso(now); saveState();
       const late = await ofText('late');
-      for (const prof of profs) { const sum = await als.run({ prof }, () => resumeText(period('today'))); await broadcast([{ kind: 'daily', prof, text: sum + '\n\n' + late }]); }
+      for (const prof of profs) { const sum = await als.run({ prof }, () => resumeText(period('today'))); await broadcast([{ kind: 'daily', prof, text: prof === 'elec' ? sum : sum + '\n\n' + late }]); }
     }
   } catch (e) { console.error('telegram poll error:', e.message); } finally { inPoll = false; }
 }
