@@ -22,14 +22,15 @@ const als = new AsyncLocalStorage();                                  // the pro
 const curProf = () => (als.getStore() || {}).prof || 'meca';
 // Profiles: every allowed chat follows "meca" (mécanique) or "elec" (électrique & automatique): its own article filter, wording and notifications.
 // TELEGRAM_PROFILES=123456:meca,789012:elec   (a chat that is not listed gets TELEGRAM_DEFAULT_PROFILE, "meca" by default)
-const PROFILES = { meca: { name: 'mécanique' }, elec: { name: 'électrique & automatique' } };
-const normProf = (v) => (/^\s*([eé]lec|auto)/i.test(String(v || '')) ? 'elec' : 'meca');
+const PROFILES = { meca: { name: 'mécanique' }, elec: { name: 'électrique & automatique' }, both: { name: 'mécani\u200bque + électrique & automatique' } };
+// profiles: meca, elec, both (= mécanique AND électrique & automatique: both article lists, OF kept); written meca / elec / both (also meca+elec, tout)
+const normProf = (v) => { const x = String(v || '').trim(); return /^(both|all|tout|m[eé]ca\w*\s*[+&]\s*[eé]lec|[eé]lec\w*\s*[+&]\s*m[eé]ca)/i.test(x) ? 'both' : /^([eé]lec|auto)/i.test(x) ? 'elec' : 'meca'; };
 function profileOf(chat) {
   for (const it of String(env('TELEGRAM_PROFILES', '')).split(/[,;\s]+/)) { const i = it.indexOf(':'); if (i > 0 && it.slice(0, i).trim() === String(chat)) return normProf(it.slice(i + 1)); }
   return normProf(env('TELEGRAM_DEFAULT_PROFILE', 'meca'));
 }
-const loc = (text, prof) => (prof === 'elec' ? String(text).replace(/mécaniques?/g, 'élec. & auto.').replace(/Mécaniques?/g, 'Élec. & auto.') : text);   // wording of the messages for the électrique chats
-const locKb = (kb, prof) => (kb === MENU && prof === 'elec' ? locKb(MENU_ELEC, prof) : kb && prof === 'elec' && (kb.keyboard || kb.inline_keyboard) ? { ...kb, ...(kb.keyboard ? { keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : {}), ...(kb.inline_keyboard ? { inline_keyboard: kb.inline_keyboard.map((r) => r.map((b) => ({ ...b, text: loc(b.text, prof) }))) } : {}) } : kb);
+const loc = (text, prof) => (prof === 'elec' ? String(text).replace(/mécaniques?/g, 'élec. & auto.').replace(/Mécaniques?/g, 'Élec. & auto.') : prof === 'both' ? String(text).replace(/mécaniques?/g, 'méca. + élec.').replace(/Mécaniques?/g, 'Méca. + élec.') : text);   // wording of the messages for the électrique chats
+const locKb = (kb, prof) => (kb === MENU && prof === 'elec' ? locKb(MENU_ELEC, prof) : kb && prof !== 'meca' && (kb.keyboard || kb.inline_keyboard) ? { ...kb, ...(kb.keyboard ? { keyboard: kb.keyboard.map((r) => r.map((x) => loc(x, prof))) } : {}), ...(kb.inline_keyboard ? { inline_keyboard: kb.inline_keyboard.map((r) => r.map((b) => ({ ...b, text: loc(b.text, prof) }))) } : {}) } : kb);
 const allowed = () => new Set(String(env('TELEGRAM_ALLOWED_CHATS', '')).split(',').map((s) => s.trim()).filter(Boolean));
 // "Mécanique" = the middle part of the article code (e.g. MEC-ROUL-0012 -> ROUL) is one of these, and/or the famille / sous-famille name contains a TELEGRAM_MECA_MATCH word
 const DEFAULT_CODES = 'roul,cour,ecsr,join,crem,fero,atch,chai,divmec,poul,srax,usi,pali,parh,axxe,usin,tapi,vebl,bage,fili,redu,accp,garn,roue,chem,srcl,vent,guid,patn,rail,aimt,flsq';
@@ -103,7 +104,7 @@ function elecCond(col) {
   return parts.length ? '(' + parts.join(' or ') + ')' : '1 = 0';
 }
 // the article filter of the chat being served (mécanique or électrique & automatique)
-const meca = (col) => (curProf() === 'elec' ? elecCond(col) : mecaCond(col));
+const meca = (col) => (curProf() === 'elec' ? elecCond(col) : curProf() === 'both' ? `(${mecaCond(col)} or ${elecCond(col)})` : mecaCond(col));
 function bind(request) { patternsElec().forEach((p, i) => request.input('e' + i, sql.NVarChar, '%' + p + '%')); request.input('ofFrom', sql.NVarChar, ofFrom()); patterns().forEach((p, i) => request.input('m' + i, sql.NVarChar, '%' + p + '%')); return request; }
 async function q(text, params = {}) {
   const pool = await getPool(); const r = bind(pool.request());
@@ -322,6 +323,7 @@ async function filtreElecText() {
 }
 async function filtreText() {
   if (curProf() === 'elec') return filtreElecText();
+  if (curProf() === 'both') return (await als.run({ prof: 'meca' }, () => filtreText())).replace(/([mM])écanique/g, '$1écani\u200bque') + '\n\n' + (await filtreElecText());
   let out = head('🔎', 'Filtre « mécanique »'); let found = 0;
   if (codes().length) {
     const rows = await q(`select k.c as code, count(*) as nb from article ax inner join (values ${codes().map((c) => `('${c}')`).join(',')}) k(c) on (${NORM}) collate Latin1_General_CI_AI like '%-' + k.c + '-%' where ax.deleted = 0 group by k.c order by count(*) desc`);
@@ -373,7 +375,7 @@ Si le menu a disparu, envoyez n'importe quel message : il revient.`;
 
 // ---------- commands
 const TEXT_CMD = { '📋 OF': 'of', '📋 OF en cours': 'of', '🔎 Filtre mécanique': 'filtre', '🔧 BSM mécanique': 'bsm', '📦 Sorties magasin': 'sorties', '📥 Réceptions': 'receptions', '📊 Résumé du jour': 'resume', '🔔 Notifications': 'alertes', '🔔 Alertes': 'alertes', 'ℹ️ Aide': 'aide' };
-Object.keys(TEXT_CMD).forEach((k) => { const v = loc(k, 'elec'); if (v !== k) TEXT_CMD[v] = TEXT_CMD[k]; });   // the same buttons, worded for the électrique chats
+['elec', 'both'].forEach((pr) => Object.keys(TEXT_CMD).forEach((k) => { const v = loc(k, pr); if (v !== k) TEXT_CMD[v] = TEXT_CMD[k]; }));   // the same buttons, worded for the électrique chats
 const PERIOD_CMDS = { bsm: bsmText, sorties: sortiesText, receptions: receptionsText, resume: resumeText };
 
 async function render(cmd, arg) {
@@ -451,7 +453,7 @@ async function baseline() {
 // is waited for up to 10 minutes. `seen.max` only moves up as far as everything below it has been dealt with.
 const waiting = new Map();
 async function news(kind0, table, fetchRows, format, extra, dateOf) {
-  const kind = (curProf() === 'elec' ? 'elec:' : '') + kind0;   // each profile has its own position
+  const kind = (curProf() === 'meca' ? '' : curProf() + ':') + kind0;   // each profile has its own position
   const st = loadState(); const out = [];
   if (!st.seen[kind]) { st.seen[kind] = { max: Number((await q(MAXI(table)))[0].m) || 0, above: [] }; saveState(); return out; }
   const s = st.seen[kind];
